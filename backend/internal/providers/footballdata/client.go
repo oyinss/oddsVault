@@ -124,6 +124,7 @@ func ParseSeason(body []byte, competitionSlug, seasonName, seasonCode, division 
 		f.ProviderEventID = fmt.Sprintf("fd:%s:%s:%s:%s:%s",
 			seasonCode, division, date.Format("2006-01-02"),
 			normalize.Key(home), normalize.Key(away))
+		f.Corners = cornerPair(get(row, "HC"), get(row, "AC"))
 		fixtures = append(fixtures, f)
 	}
 	return fixtures, nil
@@ -169,6 +170,29 @@ func closingOdds(row []string, get func([]string, string) string) []providers.Od
 	addTotal("under", pick("B365C<2.5", "B365<2.5"))
 
 	return quotes
+}
+
+// cornerPair reads the full-time corner columns. Both must be present: one
+// side alone is not a verified pair, and an absent column stays nil rather
+// than 0.
+func cornerPair(home, away string) *providers.CornerPair {
+	h, okH := smallInt(home)
+	a, okA := smallInt(away)
+	if !okH || !okA {
+		return nil
+	}
+	return &providers.CornerPair{Home: h, Away: a}
+}
+
+func smallInt(raw string) (int, bool) {
+	if raw == "" {
+		return 0, false
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil || v < 0 || v > 100 {
+		return 0, false
+	}
+	return v, true
 }
 
 func intOrNil(raw string) *int {

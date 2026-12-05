@@ -141,6 +141,21 @@ var aliasPairs = [][2]string{
 	{"Strasbourg", "RC Strasbourg Alsace"},
 	{"Toulouse", "Toulouse FC"},
 	{"Troyes", "ES Troyes AC"},
+
+	// Lower-division spellings that differ between 1xBet and FotMob. The
+	// canonical side is the spelling already stored on our events. Keep the
+	// provider spelling verbatim: the normaliser folds most accents but not the
+	// Polish l with stroke, so it must be written as it arrives.
+	{"Dnyapro Mogilev", "Dnepr Mogilev"},
+	{"Rekord Bielsko-Biała", "Rekord Bielsko-Biala"},
+	{"Śląsk Wrocław ll", "Slask Wroclaw II"},
+	{"Mahasarakham Sam Bai Tao", "Mahasarakham"},
+	{"PT Satun", "Satun"},
+	{"VV Katwijk", "Katwijk"},
+	// The normaliser does not fold the Vietnamese d with stroke, so the
+	// provider spelling has to be mapped explicitly.
+	{"Nam Định", "Nam Dinh"},
+	{"S.E.F. Sassari Torres 1903", "Torres"},
 }
 
 var (
@@ -169,6 +184,29 @@ func Key(name string) string {
 	tokens := strings.Fields(folded)
 	tokens = trimClubTokens(tokens)
 	return strings.Join(tokens, " ")
+}
+
+// FixtureKey is Key with the women's marker moved to a stable trailing "w" and
+// trailing club tokens such as FC removed. Providers write "Canberra United FC
+// (W)" where our rows say "Canberra United (Women)", and that must identify the
+// same fixture without ever equating a women's side with the men's team.
+func FixtureKey(name string) string {
+	_, key := Resolve(name)
+	fields := strings.Fields(key)
+	women := false
+	if len(fields) > 1 {
+		last := fields[len(fields)-1]
+		if last == "w" || last == "women" {
+			women = true
+			fields = fields[:len(fields)-1]
+		}
+	}
+	fields = trimClubTokens(fields)
+	key = strings.Join(fields, " ")
+	if women {
+		key += " w"
+	}
+	return key
 }
 
 // Display returns a presentable name with trailing club tokens removed.

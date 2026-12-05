@@ -16,6 +16,9 @@ export type ApiState<T> = {
    * request failed. Null while the data is fresh from the API.
    */
   cachedAt: string | null;
+  /** Failed requests since the last success, so a retry button can show that
+   * the click actually did something while the API is down. */
+  attempts: number;
 };
 
 const CACHE_PREFIX = "oddsvault:cache:";
@@ -70,11 +73,29 @@ export function useApiData<T>(
   const [loading, setLoading] = useState(true);
   const [nonce, setNonce] = useState(0);
   const [cachedAt, setCachedAt] = useState<string | null>(null);
+  const [attempts, setAttempts] = useState(0);
   const hasDataRef = useRef(false);
+  // A quick tunnel or a dropped connection should not leave the page waiting
+  // for the next refresh tick. Failures retry on their own, backing off so a
+  // real outage does not hammer the API.
+  const failureRef = useRef(0);
+  const retryTimer = useRef<number | null>(null);
+  const failedRef = useRef(false);
 
-  const reload = useCallback(() => setNonce((value) => value + 1), []);
+  const clearRetry = useCallback(() => {
+    if (retryTimer.current !== null) {
+      window.clearTimeout(retryTimer.current);
+      retryTimer.current = null;
+    }
+  }, []);
+
+  const reload = useCallback(() => {
+    clearRetry();
+    setNonce((value) => value + 1);
+  }, [clearRetry]);
 
   useEffect(() => {
+    clearRetry();
     if (keyRef.current !== key) {
       keyRef.current = key;
       hasDataRef.current = false;
@@ -101,14 +122,26 @@ export function useApiData<T>(
       .then((result) => {
         if (cancelled) return;
         hasDataRef.current = true;
+        failureRef.current = 0;
+        failedRef.current = false;
         setData(result);
         setCachedAt(null);
         setError(null);
+        setAttempts(0);
         writeCache(key, result);
       })
       .catch((cause: unknown) => {
         if (cancelled) return;
         setError(cause instanceof Error ? cause.message : "unreachable");
+        setAttempts((value) => value + 1);
+        failedRef.current = true;
+        failureRef.current += 1;
+        const delay = Math.min(30_000, 3_000 * 2 ** Math.min(failureRef.current - 1, 4));
+        clearRetry();
+        retryTimer.current = window.setTimeout(() => {
+          retryTimer.current = null;
+          setNonce((value) => value + 1);
+        }, delay);
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -116,8 +149,23 @@ export function useApiData<T>(
 
     return () => {
       cancelled = true;
+      clearRetry();
     };
-  }, [key, nonce]);
+  }, [key, nonce, clearRetry]);
+
+  // A tab that sat in the background during an outage should not wait for the
+  // next tick when the person comes back to it.
+  useEffect(() => {
+    const retryOnReturn = () => {
+      if (document.visibilityState === "visible" && failedRef.current) reload();
+    };
+    document.addEventListener("visibilitychange", retryOnReturn);
+    window.addEventListener("focus", retryOnReturn);
+    return () => {
+      document.removeEventListener("visibilitychange", retryOnReturn);
+      window.removeEventListener("focus", retryOnReturn);
+    };
+  }, [reload]);
 
   useEffect(() => {
     if (!options.refreshMs) return;
@@ -125,5 +173,5 @@ export function useApiData<T>(
     return () => clearInterval(timer);
   }, [options.refreshMs, reload]);
 
-  return { data, error, loading, reload, cachedAt };
+  return { data, error, loading, reload, cachedAt, attempts };
 }

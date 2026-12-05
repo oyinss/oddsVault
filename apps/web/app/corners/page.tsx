@@ -1,8 +1,16 @@
 "use client";
 
 import Link from "next/link";
-import { usePathname, useRouter, useSearchParams } from "next/navigation";
-import { Suspense, useEffect, useState } from "react";
+import { usePathname, useSearchParams } from "next/navigation";
+import {
+  Suspense,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   faArrowDownWideShort,
   faArrowDown,
@@ -15,15 +23,17 @@ import {
   faChartLine,
   faCircleInfo,
   faClockRotateLeft,
+  faCoins,
   faFilePen,
   faFlag,
   faGaugeHigh,
   faFutbol,
   faLayerGroup,
   faMagnifyingGlass,
-  faRulerHorizontal,
+  faPlus,
   faStar,
   faXmark,
+  faTrashCan,
   faTriangleExclamation,
   faUser,
   type IconDefinition,
@@ -35,9 +45,13 @@ import { SiteHeader } from "@/components/site-header";
 import { TeamCrest } from "@/components/team-crest";
 import {
   absoluteAsset,
+  createPaperSlip,
+  deletePaperPick,
   flagUrl,
   formatAge,
+  formatMoney,
   getLiveCorners,
+  type BestPick,
   type BoardTeamForm,
   type CornerSort,
   type LiveCornerMatch,
@@ -46,16 +60,36 @@ import {
 import { useApiData } from "@/lib/use-api";
 import { useCornerAlerts } from "@/features/corners/use-corner-alerts";
 import { useCornerFavorites } from "@/features/corners/use-corner-favorites";
+import { useValueAlerts } from "@/features/corners/use-value-alerts";
+import { useAuthUser } from "@/features/auth/use-auth-user";
+import { MatchSnapshot } from "@/features/corners/match-snapshot";
+import { CornerLines } from "@/features/corners/corner-lines";
 import { PaperPickForm } from "@/features/corners/paper-pick-form";
 
-const LINE_OPTIONS: { value: number; hint: string }[] = [
-  { value: 8.5, hint: "overs" },
-  { value: 9.5, hint: "overs" },
-  { value: 10, hint: "median" },
-  { value: 10.5, hint: "" },
-  { value: 11.5, hint: "unders" },
-  { value: 12.5, hint: "unders" },
-];
+// BOARD_LINE is the fallback an early match uses before it has a read of its
+// own. Cards compare pace against their qualifying line, so most never touch
+// this value.
+const BOARD_LINE = 9.5;
+const MIN_RECOMMENDATION_ODDS = 1.8;
+
+// A slip leg is a priced line the person selected for an accumulator. The API
+// freezes the real price again when the slip is recorded, so these values are
+// only what the tray shows while the selection is being made.
+type SlipLeg = {
+  eventId: number;
+  side: "over" | "under";
+  line: number;
+  odds: number;
+  home: string;
+  away: string;
+  competition: string;
+  chance: number | null;
+  formSample: number;
+  priorSource: string;
+  capturedAt: string | null;
+  minute: number | null;
+  totalCorners: number | null;
+};
 
 export default function CornersPage() {
   // useSearchParams needs a boundary in a static export.
@@ -77,13 +111,8 @@ export default function CornersPage() {
 
 function CornersView() {
   const searchParams = useSearchParams();
-  const router = useRouter();
   const pathname = usePathname();
 
-  const [line, setLine] = useState(() => {
-    const value = Number(searchParams.get("line"));
-    return Number.isFinite(value) && value > 0 && value <= 40 ? value : 9.5;
-  });
   const [search, setSearch] = useState(() => searchParams.get("q") ?? "");
   const [sort, setSort] = useState<CornerSort>(
     () => (searchParams.get("sort") as CornerSort) ?? "remaining",
@@ -92,25 +121,262 @@ function CornersView() {
     () => (searchParams.get("then") as CornerSort) ?? "",
   );
   const sortParam = then ? `${sort},${then}` : sort;
-  const { data, loading, error, reload, cachedAt } = useApiData<LiveCorners | null>(
-    `live-corners:${line}:${sortParam}`,
-    () => getLiveCorners(line, sortParam),
+  const { data, loading, error, reload, cachedAt, attempts } = useApiData<LiveCorners | null>(
+    `live-corners:${sortParam}`,
+    () => getLiveCorners(BOARD_LINE, sortParam, readFollowedIds()),
     { refreshMs: 30000 },
   );
 
+  const [slipLegs, setSlipLegs] = useState<SlipLeg[]>([]);
+  const [slipSaving, setSlipSaving] = useState(false);
+  const [slipNotice, setSlipNotice] = useState<string | null>(null);
+  const [slipNoticeAt, setSlipNoticeAt] = useState<number | null>(null);
+  const { user, ready: authReady } = useAuthUser();
+  const stake = user?.paper_stake && user.paper_stake > 0 ? user.paper_stake : 1000;
+
   const matches = data?.matches ?? [];
-  // Recorded matches that are still live alert on every corner.
-  const recordedIds = matches
-    .filter((match) => (match.paper_picks?.length ?? 0) > 0)
-    .map((match) => match.event_id);
-  const alerts = useCornerAlerts(matches, line, recordedIds);
+  const recommendedPicks = data?.best_picks ?? [];
+  const recommendationOdds = recommendedPicks.reduce((total, pick) => total * pick.odds, 1);
+  // Recheck every board refresh: a recommendation disappears if its prices
+  // no longer meet the user's minimum of 90% of 2.00 combined odds.
+  const showRecommendation = !error && recommendedPicks.length === 2 &&
+    recommendedPicks.every((pick) =>
+      Number.isFinite(pick.odds) && pick.odds > 1 &&
+      pick.freshness === "fresh" && pick.price_captured_at !== null,
+    ) && recommendationOdds >= MIN_RECOMMENDATION_ODDS * (1 - Number.EPSILON);
+  const [recommendationNotifications, setRecommendationNotifications] = useState<NotificationPermission | "unsupported" | "loading">("loading");
+  const [autoPlayedSlipId, setAutoPlayedSlipId] = useState<number | null>(null);
+  const autoPlayAttempts = useRef(new Set<string>());
+  const [nowTick, setNowTick] = useState(Date.now());
+  useEffect(() => {
+    setRecommendationNotifications(typeof Notification === "undefined" ? "unsupported" : Notification.permission);
+  }, []);
+  useEffect(() => {
+    if (!showRecommendation || recommendationNotifications !== "granted") return;
+    const key = recommendedPicks.map((pick) => pick.event_id).sort((a, b) => a - b).join(":");
+    try {
+      if (window.localStorage.getItem("oddsvault:recommended-slip-notified") === key) return;
+      const notification = new Notification("A profitable-odds slip is available", {
+        body: `${recommendedPicks.map((pick) => `${pick.home} v ${pick.away}`).join(" · ")} · ${recommendationOdds.toFixed(2)} combined odds`,
+        tag: `recommended-slip-${key}`,
+      });
+      window.localStorage.setItem("oddsvault:recommended-slip-notified", key);
+      notification.onclick = () => {
+        window.focus();
+        notification.close();
+      };
+    } catch {
+      // The recommendation remains visible in the Corners page.
+    }
+  }, [recommendationNotifications, recommendationOdds, recommendedPicks, showRecommendation]);
+  useEffect(() => {
+    if (!showRecommendation || !authReady || !user) return;
+    const key = recommendedPicks
+      .map((pick) => `${pick.event_id}:${pick.side}:${pick.line}`)
+      .sort()
+      .join("|");
+    if (autoPlayAttempts.current.has(key)) return;
+    let recorded: string[] = [];
+    try {
+      recorded = JSON.parse(window.localStorage.getItem("oddsvault:auto-played-recommendations") ?? "[]") as string[];
+    } catch {
+      recorded = [];
+    }
+    if (recorded.includes(key)) return;
+    autoPlayAttempts.current.add(key);
+    void createPaperSlip(
+      recommendedPicks.map((pick) => ({
+        event_id: pick.event_id,
+        side: pick.side,
+        line: pick.line,
+      })),
+    ).then((slip) => {
+      recorded = [...recorded.filter((entry) => entry !== key), key].slice(-100);
+      try {
+        window.localStorage.setItem("oddsvault:auto-played-recommendations", JSON.stringify(recorded));
+      } catch {
+        // The successful server record is still shown even if browser storage is unavailable.
+      }
+      setAutoPlayedSlipId(slip.id);
+      setSlipNotice(`Recommendation automatically recorded as Slip #${slip.id} at ${slip.combined_odds.toFixed(3)} combined odds.`);
+      setSlipNoticeAt(Date.now());
+    }).catch((cause: unknown) => {
+      autoPlayAttempts.current.delete(key);
+      setSlipNotice(cause instanceof Error ? `Could not auto-record the recommendation: ${cause.message}` : "Could not auto-record the recommendation.");
+      setSlipNoticeAt(Date.now());
+    });
+  }, [authReady, recommendedPicks, showRecommendation, user]);
+  const enableRecommendationNotifications = async () => {
+    if (typeof Notification === "undefined") {
+      setRecommendationNotifications("unsupported");
+      return;
+    }
+    const permission = await Notification.requestPermission();
+    setRecommendationNotifications(permission);
+  };
+  // Alerts are opt-in per match through the notify button. A recorded pick is a
+  // note on the board and does not subscribe to its corners.
+  const alerts = useCornerAlerts(matches, BOARD_LINE);
+  // A price that sits well under the model's chance is worth a clickable
+  // alert, separate from the per-match count watches.
+  const valueAlerts = useValueAlerts(matches);
+  const [valueAlertAt, setValueAlertAt] = useState<number | null>(null);
+  useEffect(() => {
+    if (valueAlerts.alert) setValueAlertAt(Date.now());
+    else setValueAlertAt(null);
+  }, [valueAlerts.alert]);
+  const [alertsNoticeAt, setAlertsNoticeAt] = useState<number | null>(null);
+  useEffect(() => {
+    if (alerts.notice) setAlertsNoticeAt(Date.now());
+    else setAlertsNoticeAt(null);
+  }, [alerts.notice]);
   const favorites = useCornerFavorites(matches);
+
+  // The slip tray holds the lines selected for one accumulator. Selecting the
+  // same line again removes it; the single-pick recorder stays independent.
+  const addSlipLeg = useCallback((leg: SlipLeg) => {
+    const key = `${leg.eventId}:${leg.side}:${leg.line}`;
+    setSlipLegs((current) => {
+      if (current.some((l) => `${l.eventId}:${l.side}:${l.line}` === key)) {
+        return current.filter((l) => `${l.eventId}:${l.side}:${l.line}` !== key);
+      }
+      if (current.length >= 5) {
+        setSlipNotice("A slip holds up to 5 legs. Record this one first.");
+        setSlipNoticeAt(Date.now());
+        return current;
+      }
+      return [...current, leg];
+    });
+  }, []);
+
+  const addMatchToSlip = useCallback(
+    (match: LiveCornerMatch, side: "over" | "under", line: number) => {
+      const odds = match.corner_odds;
+      if (!odds || odds.status !== "available" || odds.freshness !== "fresh") {
+        setSlipNotice("1xBet has no fresh price on that match.");
+        setSlipNoticeAt(Date.now());
+        return;
+      }
+      const quote = odds.quotes.find(
+        (q) =>
+          q.side === side &&
+          q.line === line &&
+          q.status === "available" &&
+          q.decimal_odds !== null,
+      );
+      if (!quote?.decimal_odds) {
+        setSlipNotice("That line is not priced on 1xBet.");
+        setSlipNoticeAt(Date.now());
+        return;
+      }
+      const over = match.model_over?.[line.toFixed(1)] ?? null;
+      const chance = over === null ? null : side === "over" ? over : 1 - over;
+      let formSample = 0;
+      if (match.home_form && match.home_form.sample >= 3) {
+        formSample += match.home_form.sample;
+      }
+      if (match.away_form && match.away_form.sample >= 3) {
+        formSample += match.away_form.sample;
+      }
+      addSlipLeg({
+        eventId: match.event_id,
+        side,
+        line,
+        odds: quote.decimal_odds,
+        home: match.home.name,
+        away: match.away.name,
+        competition: match.competition,
+        chance,
+        formSample,
+        priorSource: match.prior_source ?? "neutral",
+        capturedAt: odds.captured_at ?? null,
+        minute: match.minute,
+        totalCorners: match.total_corners,
+      });
+    },
+    [addSlipLeg],
+  );
+
+  const addBestPickToSlip = useCallback(
+    (pick: BestPick) => {
+      addSlipLeg({
+        eventId: pick.event_id,
+        side: pick.side,
+        line: pick.line,
+        odds: pick.odds,
+        home: pick.home,
+        away: pick.away,
+        competition: pick.competition,
+        chance: pick.model_probability,
+        formSample: pick.form_sample,
+        priorSource: pick.prior_source,
+        capturedAt: pick.price_captured_at,
+        minute: pick.minute,
+        totalCorners: pick.total_corners,
+      });
+    },
+    [addSlipLeg],
+  );
+
+  const combinedOdds = slipLegs.reduce((total, leg) => total * leg.odds, 1);
+
+  async function recordSlip() {
+    if (slipLegs.length < 2 || slipSaving) return;
+    setSlipSaving(true);
+    try {
+      const slip = await createPaperSlip(
+        slipLegs.map((leg) => ({
+          event_id: leg.eventId,
+          side: leg.side,
+          line: leg.line,
+        })),
+      );
+      setSlipLegs([]);
+      setSlipNotice(
+        `Slip #${slip.id} recorded at ${slip.combined_odds.toFixed(3)} combined odds.`,
+      );
+      setSlipNoticeAt(Date.now());
+      reload();
+    } catch (cause) {
+      setSlipNotice(
+        cause instanceof Error ? cause.message : "Could not record the slip.",
+      );
+      setSlipNoticeAt(Date.now());
+    } finally {
+      setSlipSaving(false);
+    }
+  }
+
+
+
+  // A notification or value alert reveals the card it names instead of sending
+  // the person to the bookmaker. When the card is filtered off the board, the
+  // page reopens with ?event=<id> and focuses it once the data arrives.
+  const [highlightId, setHighlightId] = useState<number | null>(null);
+  const focusMatch = useCallback((eventId: number) => {
+    const element = document.querySelector(
+      `[data-corner-event="${eventId}"]`,
+    );
+    if (!element) return false;
+    element.scrollIntoView({ behavior: "smooth", block: "center" });
+    setHighlightId(eventId);
+    window.setTimeout(() => {
+      setHighlightId((current) => (current === eventId ? null : current));
+    }, 3000);
+    return true;
+  }, []);
   const [onlyFollowed, setOnlyFollowed] = useState(
     () => searchParams.get("followed") === "1",
   );
-  // Storage keeps a follow after the match ends, so count only the ones still
-  // on the live board; the board itself no longer lists finished games.
-  const liveFollowed = matches.filter((match) =>
+  // A followed match that has finished stays on the board while Following is
+  // on. When it is off, the list stays live-only so finished games do not
+  // clutter the priced board.
+  const boardMatches = matches.filter(
+    (match) =>
+      match.event_status !== "finished" ||
+      (onlyFollowed && favorites.isFollowed(match.event_id)),
+  );
+  const liveFollowed = boardMatches.filter((match) =>
     favorites.isFollowed(match.event_id),
   ).length;
   const [onlyRecorded, setOnlyRecorded] = useState(
@@ -119,31 +385,57 @@ function CornersView() {
   const [onlyPlayed, setOnlyPlayed] = useState(
     () => searchParams.get("played") === "1",
   );
+  // Priced narrows the board to the games a bookmaker will actually take a bet
+  // on right now, instead of the ones still waiting for a capture. The board
+  // opens on that view, so a match without a current price has to be asked for.
+  const [onlyPriced, setOnlyPriced] = useState(
+    () =>
+      searchParams.get("priced") !== "0" &&
+      searchParams.get("recorded") !== "1",
+  );
   const [pickNotice, setPickNotice] = useState<string | null>(null);
+  const [pickNoticeAt, setPickNoticeAt] = useState<number | null>(null);
+
+  useEffect(() => {
+    const anyToast = pickNotice || slipNotice || alerts.notice || valueAlerts.alert;
+    if (!anyToast) return;
+    const id = setInterval(() => setNowTick(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, [pickNotice, slipNotice, alerts.notice, valueAlerts.alert]);
   const [onlySide, setOnlySide] = useState<"none" | "over" | "under">(() => {
     const side = searchParams.get("side");
     return side === "over" || side === "under" ? side : "none";
   });
   const needle = search.trim().toLowerCase();
   const searched = needle
-    ? matches.filter((match) =>
+    ? boardMatches.filter((match) =>
         [match.home.name, match.away.name, match.competition]
           .join(" ")
           .toLowerCase()
           .includes(needle),
       )
-    : matches;
-  const recordedCount = matches.filter(
+    : boardMatches;
+  const recordedCount = boardMatches.filter(
     (match) => (match.paper_picks?.length ?? 0) > 0,
   ).length;
-  const overLineCount = matches.filter(
+  const overLineCount = boardMatches.filter(
     (match) => match.rec_over_line !== null,
   ).length;
-  const underLineCount = matches.filter(
+  const underLineCount = boardMatches.filter(
     (match) => match.rec_under_line !== null,
   ).length;
-  const playedCount = matches.filter(
+  const playedCount = boardMatches.filter(
     (match) => (match.bet_history?.legs ?? 0) > 0,
+  ).length;
+  const pricedCount = boardMatches.filter(
+    (match) =>
+      hasAvailableOdds(match) && (match.paper_picks?.length ?? 0) === 0,
+  ).length;
+  // A priced match that already carries a recorded pick belongs to the Recorded
+  // view, not this one, so the Priced count and list both leave it out.
+  const pricedRecordedCount = boardMatches.filter(
+    (match) =>
+      hasAvailableOdds(match) && (match.paper_picks?.length ?? 0) > 0,
   ).length;
   const visible = searched
     .filter((match) => !onlyFollowed || favorites.isFollowed(match.event_id))
@@ -153,47 +445,205 @@ function CornersView() {
     .filter(
       (match) => !onlyPlayed || (match.bet_history?.legs ?? 0) > 0,
     )
+    .filter(
+      (match) =>
+        !onlyPriced ||
+        (hasAvailableOdds(match) && (match.paper_picks?.length ?? 0) === 0),
+    )
     .filter((match) =>
       onlySide === "over"
         ? match.rec_over_line !== null
-        : onlySide === "under"
-          ? match.rec_under_line !== null
-          : true,
+        : onlySide !== "under" || match.rec_under_line !== null,
     );
+  // The Following view is a history as well as a live list: newest kickoff
+  // first, so a match that just ended sits above the older ones.
+  const ordered = onlyFollowed
+    ? [...visible].sort(
+        (a, b) => Date.parse(b.kickoff) - Date.parse(a.kickoff),
+      )
+    : visible;
+
   const [editingId, setEditingId] = useState<number | null>(null);
   const [draft, setDraft] = useState("10");
   const [recordingId, setRecordingId] = useState<number | null>(null);
+  const persistedRecorder = useRef(false);
+  const restoredRecorder = useRef(false);
+  const anchorRef = useRef<{ id: number | null; top: number | null }>({
+    id: null,
+    top: null,
+  });
+  const orderRef = useRef<number[]>([]);
+
+  useEffect(() => {
+    if (!persistedRecorder.current) {
+      persistedRecorder.current = true;
+      return;
+    }
+    try {
+      if (recordingId === null) sessionStorage.removeItem("oddsvault:recording");
+      else sessionStorage.setItem("oddsvault:recording", String(recordingId));
+    } catch {
+      // A blocked store only costs the reload restore.
+    }
+  }, [recordingId]);
+
+  const orderedVisible = useMemo(() => {
+    if (recordingId === null) {
+      orderRef.current = ordered.map((match) => match.event_id);
+      return ordered;
+    }
+    const byId = new Map(ordered.map((match) => [match.event_id, match]));
+    const kept = orderRef.current
+      .map((id) => byId.get(id))
+      .filter((match): match is LiveCornerMatch => Boolean(match));
+    const keptIds = new Set(kept.map((match) => match.event_id));
+    const out = [...kept, ...ordered.filter((match) => !keptIds.has(match.event_id))];
+    orderRef.current = out.map((match) => match.event_id);
+    return out;
+  }, [ordered, recordingId]);
+
+  // Compensate for layout shifts above the card being recorded, so a refresh
+  // that removes or resizes other cards does not move it off screen.
+  useLayoutEffect(() => {
+    if (recordingId === null) {
+      anchorRef.current = { id: null, top: null };
+      return;
+    }
+    const element = document.querySelector<HTMLElement>(
+      `[data-corner-event="${recordingId}"]`,
+    );
+    if (!element) return;
+    const top = element.getBoundingClientRect().top;
+    const previous = anchorRef.current;
+    if (previous.id === recordingId && previous.top !== null) {
+      const delta = top - previous.top;
+      if (Math.abs(delta) > 6) window.scrollBy(0, delta);
+    }
+    anchorRef.current = {
+      id: recordingId,
+      top: element.getBoundingClientRect().top,
+    };
+  }, [orderedVisible, recordingId]);
+
+  // Track the user's own scrolling so the anchor compares like with like.
+  useEffect(() => {
+    if (recordingId === null) return;
+    let frame = 0;
+    const track = () => {
+      frame = 0;
+      const element = document.querySelector<HTMLElement>(
+        `[data-corner-event="${recordingId}"]`,
+      );
+      if (element) {
+        anchorRef.current = {
+          id: recordingId,
+          top: element.getBoundingClientRect().top,
+        };
+      }
+    };
+    const onScroll = () => {
+      if (!frame) frame = requestAnimationFrame(track);
+    };
+    window.addEventListener("scroll", onScroll, { passive: true });
+    track();
+    return () => {
+      window.removeEventListener("scroll", onScroll);
+      if (frame) cancelAnimationFrame(frame);
+    };
+  }, [recordingId]);
+
+  // Restore the recorder once the first board payload arrives, so a reload
+  // lands back on the same match.
+  useEffect(() => {
+    if (restoredRecorder.current || boardMatches.length === 0) return;
+    restoredRecorder.current = true;
+    try {
+      const saved = Number(sessionStorage.getItem("oddsvault:recording"));
+      if (saved && boardMatches.some((match) => match.event_id === saved)) {
+        setRecordingId(saved);
+      } else {
+        sessionStorage.removeItem("oddsvault:recording");
+      }
+    } catch {
+      // Ignore a blocked store.
+    }
+  }, [boardMatches]);
 
   // Every filter lives in the URL, so a reload or a shared link opens the same
   // view. Defaults are omitted to keep the address short.
   useEffect(() => {
     const params = new URLSearchParams();
-    if (line !== 9.5) params.set("line", String(line));
     if (sort !== "remaining") params.set("sort", sort);
     if (then) params.set("then", then);
     if (search.trim()) params.set("q", search.trim());
     if (onlyRecorded) params.set("recorded", "1");
     if (onlyPlayed) params.set("played", "1");
+    if (!onlyPriced) params.set("priced", "0");
     if (onlySide !== "none") params.set("side", onlySide);
     if (onlyFollowed) params.set("followed", "1");
     const next = params.toString();
-    router.replace(next ? `${pathname}?${next}` : pathname, { scroll: false });
+    // history.replaceState keeps the address shareable without a Next
+    // navigation: a router.replace on a query-only change scrolls the board
+    // back to the top, which throws away the card someone was reading.
+    window.history.replaceState(null, "", next ? `${pathname}?${next}` : pathname);
   }, [
-    line,
     sort,
     then,
     search,
     onlyRecorded,
     onlyPlayed,
+    onlyPriced,
     onlySide,
     onlyFollowed,
     pathname,
-    router,
+  ]);
+
+  // One place handles "show me this match": a value alert, a notification or a
+  // ?event=<id> link. If the current filters hide the card, they clear so the
+  // match can be shown rather than silently doing nothing.
+  const [focusRequest, setFocusRequest] = useState<number | null>(() => {
+    const raw = Number(searchParams.get("event"));
+    return Number.isFinite(raw) && raw > 0 ? raw : null;
+  });
+  useEffect(() => {
+    const onFocusRequest = (event: Event) => {
+      const eventId = Number((event as CustomEvent<number>).detail);
+      if (Number.isFinite(eventId) && eventId > 0) setFocusRequest(eventId);
+    };
+    window.addEventListener("oddsvault:focus-match", onFocusRequest);
+    return () =>
+      window.removeEventListener("oddsvault:focus-match", onFocusRequest);
+  }, []);
+  useEffect(() => {
+    if (focusRequest === null || matches.length === 0) return;
+    if (focusMatch(focusRequest)) {
+      setFocusRequest(null);
+      return;
+    }
+    if (onlyPriced || onlyRecorded || onlyPlayed || onlyFollowed || search.trim()) {
+      setOnlyPriced(false);
+      setOnlyRecorded(false);
+      setOnlyPlayed(false);
+      setOnlyFollowed(false);
+      setSearch("");
+    }
+  }, [
+    focusRequest,
+    matches.length,
+    onlyPriced,
+    onlyRecorded,
+    onlyPlayed,
+    onlyFollowed,
+    search,
+    focusMatch,
   ]);
 
   useEffect(() => {
     if (!pickNotice) return;
-    const timer = setTimeout(() => setPickNotice(null), 6000);
+    const timer = setTimeout(() => {
+      setPickNotice(null);
+      setPickNoticeAt(null);
+    }, 6000);
     return () => clearTimeout(timer);
   }, [pickNotice]);
 
@@ -202,14 +652,15 @@ function CornersView() {
     const existing = alerts.watches.find(
       (watch) => watch.eventId === match.event_id,
     );
-    setDraft(String(existing?.threshold ?? Math.max(line, current + 1)));
+    const paceLine = match.pace_line ?? BOARD_LINE;
+    setDraft(String(existing?.threshold ?? Math.max(paceLine, current + 1)));
     setEditingId(match.event_id);
   }
 
   return (
     <>
       <SiteHeader />
-      <main className="w-full px-4 py-8 sm:px-6 lg:px-8">
+      <main className={`w-full px-4 py-8 sm:px-6 lg:px-8 ${slipLegs.length > 0 ? "pb-40" : ""}`}>
         <div className="flex flex-wrap items-end justify-between gap-4">
           <div>
             <p className="font-mono text-[11px] tracking-widest text-turf-300 uppercase">
@@ -219,31 +670,16 @@ function CornersView() {
               Corner pace board
             </h1>
             <p className="mt-2 max-w-2xl text-sm leading-relaxed text-mist-300">
-              Corner counts refresh from the live provider every 90 seconds.
-              Pace and projection are straight arithmetic from the current count
-              and the match clock, so you can compare a match with the line you
-              are looking at on the bookmaker. Matches whose provider publishes
-              no corner count are not listed.
+              Corner counts refresh from the live provider every 30 seconds.
+              Pace and projection are arithmetic from the current count, blended
+              with each team&apos;s last-five corner totals, so a read exists from
+              kickoff instead of waiting for the 15th minute. Matches whose
+              provider publishes no corner count are not listed. The board opens
+              on priced games you have not recorded yet; a recorded pick moves to
+              the Recorded view.
             </p>
           </div>
           <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
-            <label className="flex items-center gap-2 rounded-xl border border-line bg-ink-900 px-3 py-2">
-              <span className="flex items-center gap-1.5 font-mono text-[10px] tracking-widest text-mist-500 uppercase">
-                <FontAwesomeIcon icon={faRulerHorizontal} className="size-3" />
-                Board line
-              </span>
-              <select
-                value={line}
-                onChange={(event) => setLine(Number(event.target.value))}
-                className="bg-transparent font-mono text-sm text-mist-100 outline-none"
-              >
-                {LINE_OPTIONS.map((option) => (
-                  <option key={option.value} value={option.value} className="bg-ink-900">
-                    {option.value} {option.hint ? `· ${option.hint}` : ""}
-                  </option>
-                ))}
-              </select>
-            </label>
             <label className="flex items-center gap-2 rounded-xl border border-line bg-ink-900 px-3 py-2">
               <span className="flex items-center gap-1.5 font-mono text-[10px] tracking-widest text-mist-500 uppercase">
                 <FontAwesomeIcon icon={faArrowDownWideShort} className="size-3" />
@@ -326,16 +762,46 @@ function CornersView() {
         <div className="mt-3 flex flex-wrap items-center gap-3">
           <p className="font-mono text-[10px] tracking-widest text-mist-500 uppercase">
             {data?.generated_at ? formatAge(data.generated_at) : "not loaded"} ·{" "}
-            {needle
-              ? `${visible.length} of ${matches.length} matches`
-              : `${matches.length} live ${matches.length === 1 ? "match" : "matches"}`}
+            {visible.length !== boardMatches.length
+              ? `${visible.length} of ${boardMatches.length} matches`
+              : `${boardMatches.length} live ${boardMatches.length === 1 ? "match" : "matches"}`}
           </p>
           <span className="font-mono text-[10px] text-mist-500">
             {alerts.watches.length} watched · use the bell on a match to add one
           </span>
+          {recommendationNotifications !== "granted" ? (
+            <button
+              type="button"
+              onClick={() => void enableRecommendationNotifications()}
+              disabled={recommendationNotifications === "loading" || recommendationNotifications === "unsupported" || recommendationNotifications === "denied"}
+              title={recommendationNotifications === "unsupported" ? "This browser does not support notifications" : recommendationNotifications === "denied" ? "Allow notifications for OddsVault in your browser settings" : "Notify when a qualifying 2-game recommendation is available"}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-turf-400/30 px-2.5 py-1 font-mono text-[10px] tracking-widest text-turf-300 uppercase disabled:opacity-50"
+            >
+              <FontAwesomeIcon icon={faBell} className="size-2.5" />
+              {recommendationNotifications === "denied" ? "allow notifications in browser" : recommendationNotifications === "unsupported" ? "notifications unavailable" : "notify me about recommendations"}
+            </button>
+          ) : null}
         </div>
 
-        <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-5">
+        <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6">
+          <FilterCard
+            label="Priced"
+            value={pricedCount}
+            icon={faCoins}
+            active={onlyPriced}
+            hint={
+              onlyPriced
+                ? "Show every live match again"
+                : "Show only priced matches you have not recorded yet"
+            }
+            onToggle={() => {
+              const next = !onlyPriced;
+              // Priced and Recorded are complementary: a recorded match leaves
+              // Priced for Recorded, so turning one on releases the other.
+              if (next && onlyRecorded) setOnlyRecorded(false);
+              setOnlyPriced(next);
+            }}
+          />
           <FilterCard
             label="Recorded"
             value={recordedCount}
@@ -346,7 +812,11 @@ function CornersView() {
                 ? "Show every live match again"
                 : "Show only matches with a recorded paper pick"
             }
-            onToggle={() => setOnlyRecorded((value) => !value)}
+            onToggle={() => {
+              const next = !onlyRecorded;
+              if (next && onlyPriced) setOnlyPriced(false);
+              setOnlyRecorded(next);
+            }}
           />
           <FilterCard
             label="Over lines"
@@ -391,24 +861,144 @@ function CornersView() {
         </div>
 
         {error && cachedAt ? (
-          <div className="mt-3 flex flex-wrap items-center gap-3 rounded-xl border border-flag-400/30 bg-flag-400/[0.04] px-3 py-2">
+          <div
+            className="mt-3 flex flex-wrap items-center gap-3 rounded-xl border border-flag-400/30 bg-flag-400/[0.04] px-3 py-2"
+            aria-busy={loading}
+          >
             <FontAwesomeIcon
               icon={faCircleInfo}
               className="size-3 text-flag-400"
             />
-            <p className="flex-1 text-xs leading-relaxed text-mist-300">
-              The API is not answering, so this is the last board we saved in
-              this browser, {formatAge(cachedAt)}. Counts and prices in it are
-              as old as that stamp.
-            </p>
+            <div className="min-w-0 flex-1">
+              <p className="text-xs leading-relaxed text-mist-300">
+                Live updates paused. This is the board saved in this browser,{" "}
+                {formatAge(cachedAt)}. It is reconnecting on its own; counts and
+                prices are as old as that stamp.
+              </p>
+              <p className="mt-1 font-mono text-[10px] leading-relaxed text-flag-300/80">
+                {loading
+                  ? "checking the API now..."
+                  : `last attempt: ${error}${attempts > 0 ? ` (retry ${attempts})` : ""}`}
+              </p>
+              <p className="mt-0.5 text-[10px] leading-relaxed text-mist-500">
+                This is a server-side outage: retry succeeds once the API tunnel
+                is back.
+              </p>
+            </div>
             <button
               type="button"
               onClick={reload}
-              className="rounded-lg border border-flag-400/40 px-2.5 py-1 font-mono text-[10px] tracking-widest text-flag-400 uppercase transition hover:bg-flag-400/10"
+              disabled={loading}
+              className="rounded-lg border border-flag-400/40 px-2.5 py-1 font-mono text-[10px] tracking-widest text-flag-400 uppercase transition hover:bg-flag-400/10 disabled:cursor-wait disabled:opacity-60"
             >
-              retry
+              {loading ? "retrying..." : "retry now"}
             </button>
           </div>
+        ) : null}
+
+        {showRecommendation ? (
+          <section className="mt-4 rounded-2xl border border-turf-400/30 bg-turf-500/[0.04] p-4">
+            {(() => {
+              const pairOdds = recommendationOdds;
+              const pairReturn = stake * pairOdds;
+              return (
+                <div className="mb-3 flex flex-wrap items-center gap-x-5 gap-y-2 rounded-xl border border-turf-400/20 bg-ink-950/40 px-3 py-2.5">
+                  <div>
+                    <p className="font-mono text-[9px] tracking-widest text-mist-500 uppercase">2-leg combined odds</p>
+                    <p className="font-mono text-sm font-bold tabular-nums text-turf-200">{pairOdds.toFixed(3)}×</p>
+                  </div>
+                  <div>
+                    <p className="font-mono text-[9px] tracking-widest text-mist-500 uppercase">stake</p>
+                    <p className="font-mono text-sm font-bold tabular-nums text-mist-100">{formatMoney(stake)}</p>
+                  </div>
+                  <div>
+                    <p className="font-mono text-[9px] tracking-widest text-mist-500 uppercase">potential return</p>
+                    <p className="font-mono text-sm font-bold tabular-nums text-turf-200">{formatMoney(pairReturn)}</p>
+                  </div>
+                  <div>
+                    <p className="font-mono text-[9px] tracking-widest text-mist-500 uppercase">potential winnings</p>
+                    <p className="font-mono text-sm font-bold tabular-nums text-turf-200">{formatMoney(pairReturn - stake)}</p>
+                  </div>
+                  <p className="ml-auto text-[9px] text-mist-500">Live prices · returns are estimates, not settled results</p>
+                </div>
+              );
+            })()}
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <p className="font-mono text-[10px] tracking-widest text-turf-300 uppercase">
+                  Emife slip profile · 2 legs · minimum 1.80 combined odds
+                </p>
+                <p className="mt-1 max-w-2xl text-xs leading-relaxed text-mist-400">
+                  Two matches ranked by model chance, targeting combined odds around 2.00. This recommendation is shown only while fresh prices total at least 1.80. Model probabilities do not guarantee a win. Add both to build a 2-game slip.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => recommendedPicks.forEach(addBestPickToSlip)}
+                disabled={slipLegs.length + recommendedPicks.length > 5}
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-turf-400/50 bg-turf-500/10 px-3 py-1.5 font-mono text-[10px] tracking-widest text-turf-200 uppercase transition hover:bg-turf-500/20 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <FontAwesomeIcon icon={faPlus} className="size-2.5" />
+                add both to slip
+              </button>
+            </div>
+            <div className="mt-3 grid gap-2 sm:grid-cols-2">
+              {recommendedPicks.map((pick) => {
+                const key = `${pick.event_id}:${pick.side}:${pick.line}`;
+                const inSlip = slipLegs.some(
+                  (l) => `${l.eventId}:${l.side}:${l.line}` === key,
+                );
+                return (
+                  <div
+                    key={key}
+                    className="rounded-xl border border-line bg-ink-900/60 p-3"
+                  >
+                    <p className="truncate text-xs font-semibold text-mist-100">
+                      {pick.home} v {pick.away}
+                    </p>
+                    <p className="mt-0.5 truncate font-mono text-[9px] tracking-widest text-mist-500 uppercase">
+                      {pick.competition}
+                    </p>
+                    <div className="mt-2 flex flex-wrap items-baseline gap-2">
+                      <span className="font-mono text-sm font-bold text-turf-200 uppercase">
+                        {pick.side} {pick.line}
+                      </span>
+                      <span className="font-mono text-xs text-mist-300">
+                        @ {pick.odds.toFixed(3)}
+                      </span>
+                      <span className="ml-auto font-mono text-sm font-bold text-turf-100">
+                        {Math.round(pick.model_probability * 100)}%
+                      </span>
+                    </div>
+                    <p className="mt-1 font-mono text-[9px] leading-relaxed text-mist-500">
+                      n={pick.form_sample} ·{" "}
+                      {pick.prior_source === "neutral"
+                        ? "neutral prior, no form sample"
+                        : "form matches"}{" "}
+                      · {pick.minute ?? "?"}&apos; · {pick.total_corners ?? "?"}{" "}
+                      corners ·{" "}
+                      {pick.price_captured_at
+                        ? formatAge(pick.price_captured_at)
+                        : "no capture"}{" "}
+                      · {pick.freshness}
+                      {pick.model_risk ? " · early read" : ""}
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => addBestPickToSlip(pick)}
+                      className={`mt-2 rounded-lg border px-2.5 py-1 font-mono text-[9px] tracking-widest uppercase transition ${
+                        inSlip
+                          ? "border-flag-400/40 text-flag-400 hover:bg-flag-400/10"
+                          : "border-line text-mist-300 hover:border-turf-400/50 hover:text-turf-200"
+                      }`}
+                    >
+                      {inSlip ? "remove from slip" : "add to slip"}
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          </section>
         ) : null}
 
         {(!cachedAt && error) || (!loading && data === null && !cachedAt) ? (
@@ -422,15 +1012,16 @@ function CornersView() {
             <button
               type="button"
               onClick={reload}
-              className="mt-3 inline-flex items-center gap-2 rounded-lg border border-flag-400/40 px-3 py-1.5 text-xs font-semibold text-flag-400 transition hover:bg-flag-400/10"
+              disabled={loading}
+              className="mt-3 inline-flex items-center gap-2 rounded-lg border border-flag-400/40 px-3 py-1.5 text-xs font-semibold text-flag-400 transition hover:bg-flag-400/10 disabled:cursor-wait disabled:opacity-60"
             >
               <FontAwesomeIcon icon={faArrowsRotate} className="size-3" />
-              Try again
+              {loading ? "retrying..." : "Try again"}
             </button>
           </div>
         ) : loading && !data ? (
           <LoadingNote label="Reading live matches…" />
-        ) : matches.length === 0 ? (
+        ) : boardMatches.length === 0 ? (
           <div className="mt-6 rounded-2xl border border-line bg-ink-900/60 p-6">
             <p className="text-sm font-medium text-mist-100">
               No football matches are live right now.
@@ -456,6 +1047,29 @@ function CornersView() {
               className="mt-3 rounded-lg border border-line px-3 py-1.5 text-xs font-semibold text-mist-200 hover:border-white/20 hover:text-mist-100"
             >
               Show all live matches
+            </button>
+          </div>
+        ) : !needle && onlyPriced && visible.length === 0 ? (
+          <div className="mt-6 rounded-2xl border border-line bg-ink-900/60 p-6">
+            <p className="text-sm font-medium text-mist-100">
+              {pricedRecordedCount > 0
+                ? "Every priced match already has a recorded pick."
+                : "No live match has a usable corner price right now."}
+            </p>
+            <p className="mt-1 max-w-2xl text-xs leading-relaxed text-mist-400">
+              {pricedRecordedCount > 0
+                ? "Those games now live in Recorded, where you can edit or check the pick. A recorded match leaves this view so the board only shows what is still waiting on you."
+                : "1xBet has not quoted corners for the games on this board yet, or the last capture is stale. Prices are captured on a timer and only count here while they are fresh."}
+            </p>
+            <button
+              type="button"
+              onClick={() => {
+                setOnlyPriced(false);
+                if (pricedRecordedCount > 0) setOnlyRecorded(true);
+              }}
+              className="mt-3 rounded-lg border border-line px-3 py-1.5 text-xs font-semibold text-mist-200 hover:border-white/20 hover:text-mist-100"
+            >
+              {pricedRecordedCount > 0 ? "Show recorded matches" : "Show all live matches"}
             </button>
           </div>
         ) : onlyRecorded && visible.length === 0 ? (
@@ -514,11 +1128,14 @@ function CornersView() {
         ) : visible.length === 0 ? (
           <div className="mt-6 rounded-2xl border border-line bg-ink-900/60 p-6">
             <p className="text-sm font-medium text-mist-100">
-              No live match matches “{search.trim()}”.
+              {searched.length === 0
+                ? `No live match matches “${search.trim()}”.`
+                : `No match matches “${search.trim()}” with the current filters.`}
             </p>
             <p className="mt-1 text-xs text-mist-400">
-              The search covers team and competition names on the live board
-              only. Clear it to see all {matches.length} matches.
+              {searched.length === 0
+                ? `The search covers team and competition names on the board only. Clear it to see all ${boardMatches.length} matches.`
+                : "The search found matches, but the active filters hide them. Clear the search or switch a filter off to see them."}
             </p>
             <button
               type="button"
@@ -530,11 +1147,12 @@ function CornersView() {
           </div>
         ) : (
           <div className="mt-6 space-y-3">
-            {visible.map((match) => (
+            {orderedVisible.map((match) => (
               <MatchCard
                 key={match.event_id}
                 match={match}
-                line={line}
+                highlighted={highlightId === match.event_id}
+                line={match.pace_line ?? BOARD_LINE}
                 watched={alerts.isWatched(match.event_id)}
                 followed={favorites.isFollowed(match.event_id)}
                 onToggleFollow={() => favorites.toggle(match)}
@@ -566,10 +1184,56 @@ function CornersView() {
                   setPickNotice(message);
                   reload();
                 }}
+                onDeletePick={async (id) => {
+                  if (!window.confirm("Delete this recorded paper pick?")) return;
+                  const deleted = await deletePaperPick(id);
+                  if (!deleted) {
+                    setPickNotice("Could not delete this paper pick. Please try again.");
+                    return;
+                  }
+                  setPickNotice("Paper pick deleted.");
+                  reload();
+                }}
+                onAddToSlip={addMatchToSlip}
               />
             ))}
           </div>
         )}
+
+        <section className="mt-8 rounded-2xl border border-line bg-ink-900/50 p-5">
+          <h2 className="text-sm font-semibold text-mist-100">How to pick a line</h2>
+          <p className="mt-1 text-xs text-mist-500">
+            The board narrows the market to a shortlist; it does not place a bet.
+            Work in this order.
+          </p>
+          <ol className="mt-3 grid gap-2 text-xs leading-relaxed text-mist-300 sm:grid-cols-2">
+            <li>
+              <strong className="text-mist-100">1. Start with the card&apos;s pick.</strong>{" "}
+              The Over line or Under line tile is the one line the whole likely
+              range clears. If both read pass, the board has no pick: the range
+              still spans the market.
+            </li>
+            <li>
+              <strong className="text-mist-100">2. Compare price with chance.</strong>{" "}
+              1 divided by the decimal odds is the chance the market is asking
+              for. At 1.80 that is 56%. A line is only worth taking when the
+              model chance is clearly above it; a 2 or 3 point gap is noise. The
+              model chance is an extrapolation from the current count, not a
+              fitted forecast.
+            </li>
+            <li>
+              <strong className="text-mist-100">3. Check the flags first.</strong>{" "}
+              Early pace, early projection, a stale price or a match with no
+              corner counted means the model has little to work with. Watch
+              those, do not play them.
+            </li>
+            <li>
+              <strong className="text-mist-100">4. A high chance is not value.</strong>{" "}
+              Under 4.5 at 1.04 wins almost every time and gives back the lot on
+              the one that does not. The book&apos;s margin lives in short prices.
+            </li>
+          </ol>
+        </section>
 
         <section className="mt-8 rounded-2xl border border-line bg-ink-900/50 p-5">
           <h2 className="text-sm font-semibold text-mist-100">Line guide</h2>
@@ -588,11 +1252,7 @@ function CornersView() {
             ].map((row) => (
               <div
                 key={row.line}
-                className={`rounded-lg border px-2 py-1.5 ${
-                  row.line === line
-                    ? "border-turf-400/50 bg-turf-500/10"
-                    : "border-line bg-ink-950/40"
-                }`}
+                className="rounded-lg border border-line bg-ink-950/40 px-2 py-1.5"
               >
                 <p className="font-mono text-[9px] tracking-widest text-mist-500 uppercase">
                   {row.line}
@@ -630,63 +1290,250 @@ function CornersView() {
           </h2>
           <ul className="mt-3 grid gap-2 text-xs leading-relaxed text-mist-300 sm:grid-cols-2">
             <li>
-              <strong className="text-mist-100">Projected</strong> is current
-              corners divided by minutes played, times 90. It is an
-              extrapolation, not a prediction.
+              <strong className="text-mist-100">Projected</strong> blends the
+              rate this match is setting with each team&apos;s last-five corner
+              totals, then projects it to 90. It is an extrapolation, not a
+              prediction.
             </li>
             <li>
-              <strong className="text-mist-100">Needed rate</strong> is the
-              corners still required to clear the line, divided by the minutes
-              left.
+              <strong className="text-mist-100">Prior</strong> is the historical
+              total the blend started from: the two teams&apos; recent averages,
+              or a neutral 9.5 when neither has three finished matches on file.
             </li>
             <li>
               <strong className="text-mist-100">Above pace</strong> means the
-              match is adding corners faster than the line requires. Below pace
-              is the reverse.
+              match is adding corners faster than the card&apos;s own read line
+              requires. Below pace is the reverse.
             </li>
             <li>
-              Pace is shown from the first minute but labelled early before the
-              15th. No projection is shown until then, or when the provider has
-              not published corner counts. An absent count is not a zero.
+              Before the 15th the read leans on the prior and is labelled early,
+              because the live sample is still thin. A missing corner count is
+              never treated as zero.
             </li>
           </ul>
         </section>
-        {pickNotice && (
-          <div className="fixed inset-x-4 bottom-4 z-50 mx-auto flex max-w-md items-start gap-3 rounded-xl border border-turf-400/40 bg-ink-900 px-4 py-3 shadow-2xl">
-            <FontAwesomeIcon
-              icon={faFilePen}
-              className="mt-0.5 size-3.5 text-turf-300"
-            />
-            <p className="flex-1 text-xs leading-relaxed text-mist-200">
-              {pickNotice}
-            </p>
-            <button
-              type="button"
-              onClick={() => setPickNotice(null)}
-              className="font-mono text-[10px] tracking-widest text-mist-500 uppercase hover:text-mist-200"
-            >
-              close
-            </button>
+      {slipLegs.length > 0 ? (
+        <div className="fixed inset-x-0 bottom-0 z-40 border-t border-turf-400/40 bg-ink-900/95 px-4 py-3 shadow-2xl backdrop-blur">
+          <div className="mx-auto flex max-w-6xl flex-wrap items-center gap-x-4 gap-y-2">
+            <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
+              <span className="font-mono text-[10px] tracking-widest text-turf-300 uppercase">
+                slip · {slipLegs.length} {slipLegs.length === 1 ? "leg" : "legs"}
+              </span>
+              {slipLegs.map((leg) => (
+                <span
+                  key={`${leg.eventId}:${leg.side}:${leg.line}`}
+                  className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-line bg-ink-950/60 px-2 py-1 font-mono text-[10px] text-mist-200"
+                >
+                  <span className="max-w-[9rem] truncate">
+                    {leg.home} v {leg.away}
+                  </span>
+                  <span className="text-turf-200 uppercase">
+                    {leg.side} {leg.line}
+                  </span>
+                  <span className="text-mist-400">@ {leg.odds.toFixed(3)}</span>
+                  <span className="text-mist-500">
+                    {leg.capturedAt ? formatAge(leg.capturedAt) : "no capture"}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => addSlipLeg(leg)}
+                    aria-label="Remove this leg from the slip"
+                    title="Remove this leg"
+                    className="grid size-4 place-items-center rounded text-mist-500 hover:text-flag-400"
+                  >
+                    <FontAwesomeIcon icon={faXmark} className="size-2.5" />
+                  </button>
+                </span>
+              ))}
+            </div>
+            <div className="flex flex-wrap items-center gap-3">
+              <div className="text-right">
+                <p className="font-mono text-[9px] tracking-widest text-mist-500 uppercase">
+                  combined odds
+                </p>
+                <p className="font-mono text-sm font-bold text-turf-100">
+                  {combinedOdds.toFixed(3)}
+                </p>
+              </div>
+              <div className="text-right">
+                <p className="font-mono text-[9px] tracking-widest text-mist-500 uppercase">
+                  at {formatMoney(stake)}
+                </p>
+                <p className="font-mono text-sm font-bold text-mist-100">
+                  {formatMoney(stake * combinedOdds)}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => void recordSlip()}
+                disabled={slipLegs.length < 2 || slipSaving}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-turf-400/50 bg-turf-500/15 px-3 py-1.5 font-mono text-[10px] tracking-widest text-turf-100 uppercase transition hover:bg-turf-500/25 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <FontAwesomeIcon icon={faPlus} className="size-2.5" />
+                {slipSaving ? "recording..." : "record slip"}
+              </button>
+              <button
+                type="button"
+                onClick={() => setSlipLegs([])}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-line px-2.5 py-1.5 font-mono text-[10px] tracking-widest text-mist-400 uppercase transition hover:text-mist-100"
+              >
+                <FontAwesomeIcon icon={faTrashCan} className="size-2.5" />
+                clear
+              </button>
+            </div>
           </div>
-        )}
-        {alerts.notice && (
-          <div className="fixed inset-x-4 bottom-4 z-50 mx-auto flex max-w-md items-start gap-3 rounded-xl border border-turf-400/40 bg-ink-900 px-4 py-3 shadow-2xl">
-            <FontAwesomeIcon icon={faBell} className="mt-0.5 size-3.5 text-turf-300" />
-            <p className="flex-1 text-xs leading-relaxed text-mist-200">
-              {alerts.notice}
-            </p>
-            <button
-              type="button"
-              onClick={alerts.dismissNotice}
-              className="font-mono text-[10px] tracking-widest text-mist-500 uppercase hover:text-mist-200"
-            >
-              close
-            </button>
+          <p className="mx-auto mt-1 max-w-6xl font-mono text-[9px] leading-relaxed text-mist-500">
+            {slipLegs.length < 2
+              ? "Add one more line to record the slip. "
+              : ""}
+            Prices are frozen again when you record. The flat stake is a
+            reading aid, not a placed bet, and slips settle separately from
+            single picks.
+          </p>
+        </div>
+      ) : null}
+
+        {(pickNotice || slipNotice || alerts.notice || valueAlerts.alert) && (
+          // Toasts sit at the top, clear of the sticky mobile header and of the
+          // sidebar layout above lg. The stack grows downward so a recorded pick
+          // and a corner alert can show together without covering each other.
+          <div className="pointer-events-none fixed inset-x-4 top-20 z-50 mx-auto flex max-w-md flex-col gap-2 lg:top-4">
+            {valueAlerts.alert ? (
+              <div className="pointer-events-auto flex items-start gap-3 rounded-xl border border-turf-400/40 bg-ink-900 px-4 py-3 shadow-2xl">
+                <FontAwesomeIcon
+                  icon={faBullseye}
+                  className="mt-0.5 size-3.5 text-turf-300"
+                />
+                <button
+                  type="button"
+                  onClick={() => {
+                    const target = valueAlerts.alert;
+                    valueAlerts.dismiss();
+                    if (target) focusMatch(target.eventId);
+                  }}
+                  title="Show this match on the board"
+                  className="flex-1 text-left text-xs leading-relaxed text-mist-200 transition hover:text-turf-100"
+                >
+                  <span className="font-mono text-[9px] tracking-widest text-turf-300 uppercase">
+                    {valueAlerts.alert.title}
+                  </span>
+                  <span className="mt-0.5 block">{valueAlerts.alert.body}</span>
+                  {toastAge(valueAlertAt, nowTick) ? (
+                    <span className="mt-1 block font-mono text-[9px] tracking-widest text-mist-500 uppercase">
+                      {toastAge(valueAlertAt, nowTick)}
+                    </span>
+                  ) : null}
+                </button>
+                <button
+                  type="button"
+                  onClick={valueAlerts.dismiss}
+                  aria-label="Dismiss notification"
+                  title="Dismiss notification"
+                  className="grid size-6 shrink-0 place-items-center rounded text-mist-500 transition hover:text-mist-200"
+                >
+                  <FontAwesomeIcon icon={faXmark} className="size-3" aria-hidden="true" />
+                </button>
+              </div>
+            ) : null}
+            {pickNotice ? (
+              <div className="pointer-events-auto flex items-start gap-3 rounded-xl border border-turf-400/40 bg-ink-900 px-4 py-3 shadow-2xl">
+                <FontAwesomeIcon
+                  icon={faFilePen}
+                  className="mt-0.5 size-3.5 text-turf-300"
+                />
+                <div className="flex-1">
+                  <p className="text-xs leading-relaxed text-mist-200">{pickNotice}</p>
+                  {toastAge(pickNoticeAt, nowTick) ? (
+                    <p className="mt-1 font-mono text-[9px] tracking-widest text-mist-500 uppercase">
+                      {toastAge(pickNoticeAt, nowTick)}
+                    </p>
+                  ) : null}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPickNotice(null);
+                    setPickNoticeAt(null);
+                  }}
+                  aria-label="Dismiss notification"
+                  title="Dismiss notification"
+                  className="grid size-6 shrink-0 place-items-center rounded text-mist-500 transition hover:text-mist-200"
+                >
+                  <FontAwesomeIcon icon={faXmark} className="size-3" aria-hidden="true" />
+                </button>
+              </div>
+            ) : null}
+            {slipNotice ? (
+              <div className="pointer-events-auto flex items-start gap-3 rounded-xl border border-turf-400/40 bg-ink-900 px-4 py-3 shadow-2xl">
+                <FontAwesomeIcon
+                  icon={faLayerGroup}
+                  className="mt-0.5 size-3.5 text-turf-300"
+                />
+                <div className="flex-1">
+                  <p className="text-xs leading-relaxed text-mist-200">
+                    {slipNotice}
+                    {autoPlayedSlipId !== null ? (
+                      <> <Link href="/my-bets/?view=slips" className="ml-2 font-semibold text-turf-300 underline">view paper slips</Link></>
+                    ) : null}
+                  </p>
+                  {toastAge(slipNoticeAt, nowTick) ? (
+                    <p className="mt-1 font-mono text-[9px] tracking-widest text-mist-500 uppercase">
+                      {toastAge(slipNoticeAt, nowTick)}
+                    </p>
+                  ) : null}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSlipNotice(null);
+                    setSlipNoticeAt(null);
+                  }}
+                  aria-label="Dismiss notification"
+                  title="Dismiss notification"
+                  className="grid size-6 shrink-0 place-items-center rounded text-mist-500 transition hover:text-mist-200"
+                >
+                  <FontAwesomeIcon icon={faXmark} className="size-3" aria-hidden="true" />
+                </button>
+              </div>
+            ) : null}
+            {alerts.notice ? (
+              <div className="pointer-events-auto flex items-start gap-3 rounded-xl border border-turf-400/40 bg-ink-900 px-4 py-3 shadow-2xl">
+                <FontAwesomeIcon icon={faBell} className="mt-0.5 size-3.5 text-turf-300" />
+                <div className="flex-1">
+                  <p className="text-xs leading-relaxed text-mist-200">{alerts.notice}</p>
+                  {toastAge(alertsNoticeAt, nowTick) ? (
+                    <p className="mt-1 font-mono text-[9px] tracking-widest text-mist-500 uppercase">
+                      {toastAge(alertsNoticeAt, nowTick)}
+                    </p>
+                  ) : null}
+                </div>
+                <button
+                  type="button"
+                  onClick={alerts.dismissNotice}
+                  aria-label="Dismiss notification"
+                  title="Dismiss notification"
+                  className="grid size-6 shrink-0 place-items-center rounded text-mist-500 transition hover:text-mist-200"
+                >
+                  <FontAwesomeIcon icon={faXmark} className="size-3" aria-hidden="true" />
+                </button>
+              </div>
+            ) : null}
           </div>
         )}
       </main>
     </>
   );
+}
+
+function toastAge(atMs: number | null, nowMs: number): string | null {
+  if (atMs == null) return null;
+  const sec = Math.max(0, Math.floor((nowMs - atMs) / 1000));
+  if (sec < 5) return "just now";
+  if (sec < 60) return `${sec}s ago`;
+  const min = Math.floor(sec / 60);
+  if (min < 60) return `${min}m ago`;
+  const hr = Math.floor(min / 60);
+  return `${hr}h ago`;
 }
 
 function kickoffClock(iso: string): string {
@@ -700,6 +1547,7 @@ function kickoffClock(iso: string): string {
 
 function MatchCard({
   match,
+  highlighted = false,
   line,
   watched,
   followed,
@@ -716,8 +1564,11 @@ function MatchCard({
   onOpenRecord,
   onCloseRecord,
   onPickSaved,
+  onDeletePick,
+  onAddToSlip,
 }: {
   match: LiveCornerMatch;
+  highlighted?: boolean;
   line: number;
   watched: boolean;
   followed: boolean;
@@ -734,10 +1585,63 @@ function MatchCard({
   onOpenRecord: () => void;
   onCloseRecord: () => void;
   onPickSaved: (message: string) => void;
+  onDeletePick: (id: number) => Promise<void>;
+  onAddToSlip: (match: LiveCornerMatch, side: "over" | "under", line: number) => void;
 }) {
   const [editingPickId, setEditingPickId] = useState<number | null>(null);
+  // A line clicked in the model strip opens the form on that exact side and
+  // line. Null means the record button's usual recommendation.
+  const [recordPreset, setRecordPreset] = useState<{
+    side: "over" | "under";
+    line: number;
+  } | null>(null);
+  // The recorder is a sheet over the board: it slides up from the bottom
+  // instead of pushing the card down, so the numbers it refers to stay put.
+  const sheetOpen = recording || editingPickId !== null;
+
+  function closeSheet() {
+    setEditingPickId(null);
+    setRecordPreset(null);
+    onCloseRecord();
+  }
+
+  useEffect(() => {
+    if (!sheetOpen) return;
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") closeSheet();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => {
+      document.body.style.overflow = previousOverflow;
+      window.removeEventListener("keydown", onKey);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sheetOpen]);
+
+  function openRecord(preset: { side: "over" | "under"; line: number } | null) {
+    setRecordPreset(preset);
+    setEditingPickId(null);
+    // When the recorder is already open, a second line click swaps the form
+    // instead of toggling it closed.
+    if (!recording) onOpenRecord();
+  }
   const editingPick =
     match.paper_picks?.find((pick) => pick.id === editingPickId) ?? null;
+  // A reported zero and a missing count are different facts. The backend
+  // publishes total_corners only when both sides were reported, so null means
+  // the count never arrived and 0 means the match has genuinely had none.
+  const noCount = match.total_corners === 0;
+  const countMissing = match.total_corners === null;
+  // The side the card reads. When both sides qualify the range is narrow, so
+  // pace tone stays neutral rather than picking one.
+  const readSide =
+    match.rec_over_line !== null && match.rec_under_line === null
+      ? "over"
+      : match.rec_under_line !== null && match.rec_over_line === null
+        ? "under"
+        : null;
   const tone =
     match.pace === "above"
       ? "border-turf-400/40 bg-turf-500/[0.06]"
@@ -747,8 +1651,13 @@ function MatchCard({
 
   return (
     <article
-      className={`rounded-2xl border ${tone} ${
-        followed ? "ring-1 ring-turf-400/25" : ""
+      data-corner-event={match.event_id}
+      className={`rounded-2xl border ${tone} transition-shadow ${
+        highlighted
+          ? "ring-2 ring-turf-400/70 shadow-[0_0_0_4px_rgba(52,211,153,0.12)]"
+          : followed
+            ? "ring-1 ring-turf-400/25"
+            : ""
       }`}
     >
       <header className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-4 py-2.5">
@@ -761,17 +1670,34 @@ function MatchCard({
             />
             {match.competition}
           </span>
-          <span className="flex items-center gap-1.5 font-mono text-[11px] text-red-300">
-            <span className="size-1.5 animate-pulse rounded-full bg-red-400" />
-            {match.clock || "live"}
-          </span>
+          {match.event_status === "finished" ? (
+            <span className="font-mono text-[11px] tracking-widest text-mist-400 uppercase">
+              finished
+            </span>
+          ) : (
+            <span className="flex items-center gap-1.5 font-mono text-[11px] text-red-300">
+              <span className="size-1.5 animate-pulse rounded-full bg-red-400" />
+              {match.clock || "live"}
+            </span>
+          )}
           <span className="font-mono text-[10px] text-mist-500">
             kickoff {kickoffClock(match.kickoff)}
           </span>
+          {match.event_status !== "finished" && !recording && !editingPick ? (
+            <button
+              type="button"
+              onClick={() => openRecord(null)}
+              title="Record a paper pick: side, line and odds, settled at full time"
+              className="inline-flex items-center gap-1.5 rounded-md border border-line px-2 py-1 font-mono text-[9px] tracking-widest text-mist-400 uppercase transition hover:border-turf-400/40 hover:text-turf-200"
+            >
+              <FontAwesomeIcon icon={faFilePen} className="size-2.5" />
+              record
+            </button>
+          ) : null}
         </div>
         <div className="flex items-center gap-2">
           <span className="font-mono text-[10px] text-mist-500">
-            corners {formatAge(match.captured_at)}
+            {countMissing ? "no corner count" : `corners ${formatAge(match.captured_at)}`}
           </span>
           <button
             type="button"
@@ -789,23 +1715,6 @@ function MatchCard({
             }`}
           >
             <FontAwesomeIcon icon={faStar} className="size-3" />
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setEditingPickId(null);
-              onOpenRecord();
-            }}
-            aria-pressed={recording}
-            title="Record a paper pick: side, line and odds, settled at full time"
-            className={`inline-flex items-center gap-1.5 rounded-md border px-2 py-1 font-mono text-[9px] tracking-widest uppercase transition ${
-              recording
-                ? "border-turf-400/40 bg-turf-500/10 text-turf-300"
-                : "border-line text-mist-400 hover:border-turf-400/40 hover:text-turf-200"
-            }`}
-          >
-            <FontAwesomeIcon icon={faFilePen} className="size-2.5" />
-            record
           </button>
           <button
             type="button"
@@ -875,14 +1784,48 @@ function MatchCard({
         </div>
       )}
 
-      {(recording || editingPick) && (
-        <div className="border-b border-line bg-ink-950/40 px-4 py-2">
-          <PaperPickForm
+      {sheetOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-end justify-center"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Record a paper pick"
+        >
+          <button
+            type="button"
+            aria-label="Close recorder"
+            onClick={closeSheet}
+            className="absolute inset-0 bg-ink-950/70 backdrop-blur-sm"
+          />
+          <div className="relative max-h-[88vh] w-full max-w-2xl overflow-y-auto rounded-t-2xl border border-line bg-ink-900 px-3 pt-2 pb-[max(1rem,env(safe-area-inset-bottom))] shadow-2xl sm:mb-3 sm:rounded-2xl">
+            <div className="mx-auto mb-2 h-1 w-10 rounded-full bg-white/15 sm:hidden" />
+            <div className="mb-1 flex items-center justify-between gap-2 px-1">
+              <span className="truncate font-mono text-[9px] tracking-widest text-mist-500 uppercase">
+                record · {match.home.name} v {match.away.name}
+              </span>
+              <button
+                type="button"
+                onClick={closeSheet}
+                className="shrink-0 font-mono text-[10px] tracking-widest text-mist-500 uppercase hover:text-mist-200"
+              >
+                close
+              </button>
+            </div>
+            <PaperPickForm
+            key={`${match.event_id}:${editingPick?.id ?? "new"}:${
+              recordPreset ? `${recordPreset.side}-${recordPreset.line}` : "default"
+            }`}
             eventId={match.event_id}
+            cornerOdds={match.corner_odds}
             defaultLine={line}
+            initialSide={recordPreset?.side}
+            initialLine={recordPreset?.line}
             recOverLine={match.rec_over_line}
             recUnderLine={match.rec_under_line}
             projectedTotal={match.projected_total}
+            modelOver={match.model_over}
+            minute={match.minute}
+            totalCorners={match.total_corners}
             editing={
               editingPick
                 ? {
@@ -894,295 +1837,31 @@ function MatchCard({
                   }
                 : null
             }
-            onCancel={() => {
-              setEditingPickId(null);
-              onCloseRecord();
-            }}
-            onSaved={(_pick, message) => {
-              // Close the form so the chip and the toast carry the result,
-              // instead of leaving a recorder open that has already saved.
-              setEditingPickId(null);
-              onCloseRecord();
-              onPickSaved(message);
-            }}
-          />
+              onCancel={closeSheet}
+              onSaved={(_pick, message) => {
+                // Close the form so the chip and the toast carry the result,
+                // instead of leaving a recorder open that has already saved.
+                closeSheet();
+                onPickSaved(message);
+              }}
+            />
+          </div>
         </div>
       )}
 
-      <div className="grid min-w-0 gap-4 px-4 py-3 lg:grid-cols-[minmax(0,1fr)_460px_360px] lg:items-start lg:gap-5">
-        <div>
-          <Link
-            href={`/corners/detail?id=${match.event_id}&line=${line}`}
-            title="Open match detail"
-            className="text-sm font-semibold text-mist-100 hover:text-turf-300"
-          >
-            <span className="flex flex-wrap items-center gap-2">
-              <TeamCrest
-                src={absoluteAsset(match.home.crest_url)}
-                name={match.home.name}
-                size={16}
-              />
-              <span>{match.home.name}</span>
-              {cornerEdge(match) === "home" ? (
-                <span
-                  className="inline-flex shrink-0"
-                  title={`Corner edge: ${match.home.name} wins ${match.home_form?.avg_for.toFixed(1)} corners a game, ${match.away.name} ${match.away_form?.avg_for.toFixed(1)}`}
-                >
-                  <FontAwesomeIcon
-                    icon={faArrowTrendUp}
-                    className="size-3 text-turf-300"
-                  />
-                </span>
-              ) : null}
-              {match.home_score !== null && match.away_score !== null ? (
-                <span className="font-mono text-xs text-mist-300">
-                  {match.home_score}-{match.away_score}
-                </span>
-              ) : null}
-              <TeamCrest
-                src={absoluteAsset(match.away.crest_url)}
-                name={match.away.name}
-                size={16}
-              />
-              <span>{match.away.name}</span>
-              {cornerEdge(match) === "away" ? (
-                <span
-                  className="inline-flex shrink-0"
-                  title={`Corner edge: ${match.away.name} wins ${match.away_form?.avg_for.toFixed(1)} corners a game, ${match.home.name} ${match.home_form?.avg_for.toFixed(1)}`}
-                >
-                  <FontAwesomeIcon
-                    icon={faArrowTrendUp}
-                    className="size-3 text-turf-300"
-                  />
-                </span>
-              ) : null}
-            </span>
-          </Link>
-
-          <div className="mt-3 flex flex-wrap items-center gap-2">
-            <CornersCell
-              label="Home corners"
-              title={match.home.name}
-              value={match.home_corners}
-            />
-            <CornersCell
-              label="Away corners"
-              title={match.away.name}
-              value={match.away_corners}
-            />
-            <CornersCell
-              label="Total corners"
-              title="Both teams"
-              value={match.total_corners}
-              strong
-            />
-            {match.paper_picks?.map((pick) => (
-              <button
-                key={pick.id}
-                type="button"
-                onClick={() => {
-                  onCloseRecord();
-                  setEditingPickId((current) =>
-                    current === pick.id ? null : pick.id,
-                  );
-                }}
-                aria-pressed={editingPickId === pick.id}
-                title={`${pick.provider} ${pick.side} ${pick.line} at ${pick.odds}. Click to edit this recording.`}
-                className={`inline-flex items-center gap-1.5 rounded border px-1.5 py-0.5 font-mono text-[9px] font-bold tracking-widest uppercase transition ${
-                  pick.side === "under"
-                    ? editingPickId === pick.id
-                      ? "border-flag-400/70 bg-flag-400/15 text-flag-400"
-                      : "border-flag-400/40 bg-flag-400/10 text-flag-400 hover:border-flag-400/70"
-                    : editingPickId === pick.id
-                      ? "border-turf-400/70 bg-turf-500/20 text-turf-100"
-                      : "border-turf-400/40 bg-turf-500/10 text-turf-200 hover:border-turf-400/70"
-                }`}
-              >
-                <FontAwesomeIcon icon={faFilePen} className="size-2.5" />
-                {pick.side === "under" ? "U" : "O"} {pick.line}
-              </button>
-            ))}
-          </div>
-
-          {match.minute !== null &&
-          match.minute > 45 &&
-          match.first_half_corners !== null &&
-          match.first_half_corners !== undefined &&
-          match.second_half_corners !== null &&
-          match.second_half_corners !== undefined ? (
-            <p
-              className="mt-1.5 font-mono text-[10px] text-mist-500"
-              title="Corners in each half, counted from the snapshots captured while the match was live. The second half figure is the current total minus the count at the break."
-            >
-              1H {match.first_half_corners} · 2H {match.second_half_corners}
-            </p>
-          ) : null}
-
-          <div className="mt-2 grid min-w-0 grid-cols-2 gap-1.5 sm:gap-2">
-          <Metric
-            label="Pace"
-            icon={faGaugeHigh}
-            hint="Corners per minute so far: total corners divided by minutes played. Shown from the first minute; before the 15th it is early and noisy."
-            value={
-              match.corners_per_minute !== null
-                ? match.corners_per_minute.toFixed(2)
-                : "-"
-            }
-            note={
-              match.early_pace
-                ? "early"
-                : match.corners_per_minute === null
-                  ? "no count"
-                  : undefined
-            }
-          />
-          <Metric
-            label="Proj."
-            icon={faChartLine}
-            hint="Current corners divided by minutes played, multiplied by 90. A straight extrapolation of the match so far, not a prediction."
-            value={
-              match.projected_total !== null
-                ? match.projected_total.toFixed(1)
-                : "-"
-            }
-            note={
-              match.projection_low !== null && match.projection_high !== null
-                ? `${match.projection_low.toFixed(0)}-${match.projection_high.toFixed(0)} likely`
-                : undefined
-            }
-          />
-          <Metric
-            label="Over line"
-            icon={faFlag}
-            hint="Highest over line that still sits below the low end of the likely range, so the whole range clears it. When the range still spans a line there is no edge and it reads pass, with the fair line shown underneath."
-            value={
-              match.rec_over_line !== null
-                ? match.rec_over_line.toFixed(1)
-                : match.projected_total !== null
-                  ? "pass"
-                  : "-"
-            }
-            small={match.rec_over_line === null && match.projected_total !== null}
-            note={
-              match.rec_over_line !== null && match.total_corners !== null
-                ? `${Math.max(0, Math.ceil(match.rec_over_line) - match.total_corners)} needed`
-                : match.rec_over_line === null && match.projected_total !== null
-                  ? `fair ${fairLine(match.projected_total)} · no edge`
-                  : match.projected_total === null
-                    ? "before 15 min"
-                    : undefined
-            }
-          />
-          <Metric
-            label="Under line"
-            icon={faFlag}
-            hint="Lowest under line that still sits above the high end of the likely range, so the whole range stays under it. When the range still spans a line there is no edge and it reads pass, with the fair line shown underneath."
-            value={
-              match.rec_under_line !== null
-                ? match.rec_under_line.toFixed(1)
-                : match.projected_total !== null
-                  ? "pass"
-                  : "-"
-            }
-            small={match.rec_under_line === null && match.projected_total !== null}
-            note={
-              match.rec_under_line !== null && match.total_corners !== null
-                ? `${Math.max(0, Math.floor(match.rec_under_line) - match.total_corners)} room`
-                : match.rec_under_line === null && match.projected_total !== null
-                  ? `fair ${fairLine(match.projected_total)} · no edge`
-                  : match.projected_total === null
-                    ? "before 15 min"
-                    : undefined
-            }
-          />
-
-          </div>
-        </div>
-
-        {match.model_over ? (
-          <div className="min-w-0">
-            <p className="font-mono text-[9px] tracking-widest text-mist-500 uppercase">
-              proj {match.projected_total?.toFixed(1) ?? "-"} · lines the read
-              backs, with that side's model chance
-            </p>
-            <div className="mt-1 grid grid-cols-2 gap-x-4 gap-y-1 font-mono text-[10px]">
-              {(
-                [
-                  { side: "over" as const, label: "OVER", tone: "text-turf-300" },
-                  { side: "under" as const, label: "UNDER", tone: "text-flag-400" },
-                ]
-              ).map((row) => {
-                const lines = Object.entries(match.model_over ?? {})
-                  .sort((a, b) => Number(a[0]) - Number(b[0]))
-                  .filter(
-                    ([line]) =>
-                      Number(line) >= 4.5 &&
-                      Number(line) <= 12.5 &&
-                      (row.side === "over"
-                        ? (match.projected_total ?? 0) > Number(line)
-                        : (match.projected_total ?? 0) < Number(line)),
-                  );
-                return (
-                  <div key={row.side} className="min-w-0">
-                    <p
-                      className={`flex items-center gap-1 font-bold ${row.tone}`}
-                    >
-                      <FontAwesomeIcon
-                        icon={row.side === "over" ? faArrowUp : faArrowDown}
-                        className="size-2.5 shrink-0"
-                      />
-                      {row.label}
-                    </p>
-                    {lines.length === 0 ? (
-                      <p className="text-mist-500">none</p>
-                    ) : (
-                      <ul className="mt-0.5 space-y-0.5">
-                        {lines.map(([line, prob]) => {
-                          const value = row.side === "over" ? prob : 1 - prob;
-                          return (
-                            <li
-                              key={line}
-                              className="flex items-baseline gap-1.5 text-mist-400"
-                              title={`At ${line} the projection is ${match.projected_total?.toFixed(1) ?? "unknown"}, so ${row.side} ${line} is backed and the model gives it ${Math.round(value * 100)}%.`}
-                            >
-                              <span className="w-8 shrink-0 text-mist-500">
-                                {line}
-                              </span>
-                              <span className="text-mist-200">
-                                {Math.round(value * 100)}%
-                              </span>
-                            </li>
-                          );
-                        })}
-                      </ul>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-        ) : null}
-
-        {match.home_form ||
-        match.away_form ||
-        (match.bet_history?.recent?.length ?? 0) > 0 ? (
-          <div className="min-w-0 space-y-2.5 lg:border-l lg:border-line lg:pl-4">
-            <FormPanel
-              title={`${match.home.name} · last 5`}
-              form={match.home_form ?? null}
-            />
-            <FormPanel
-              title={`${match.away.name} · last 5`}
-              form={match.away_form ?? null}
-            />
-            <PlayedPanel recent={match.bet_history?.recent ?? []} />
-          </div>
-        ) : (
-          <p className="font-mono text-[9px] leading-4 tracking-widest text-mist-500 uppercase lg:border-l lg:border-line lg:pl-4">
-            no stored corner form for these teams, and no linked journal legs
-          </p>
-        )}
-      </div>
+      <MatchSnapshot
+        match={match}
+        line={line}
+        detailHref={`/corners/detail?id=${match.event_id}&line=${line}`}
+        onSelectLine={(side, presetLine) => openRecord({ side, line: presetLine })}
+        onAddToSlip={(side, selectedLine) => onAddToSlip(match, side, selectedLine)}
+        activePickId={editingPickId}
+        onSelectPick={(id) => {
+          onCloseRecord();
+          setEditingPickId((current) => (current === id ? null : id));
+        }}
+        onDeletePick={onDeletePick}
+      />
 
       <footer className="flex flex-wrap items-center justify-between gap-2 border-t border-line px-4 py-2">
         <span className="flex flex-wrap items-center gap-2">
@@ -1202,7 +1881,14 @@ function MatchCard({
                 : ""}
             </Link>
           ) : null}
-          <PaceBadge pace={match.pace} line={line} early={match.early_pace} />
+          <PaceBadge
+            pace={match.pace}
+            line={line}
+            early={match.early_pace}
+            noCount={noCount}
+            missing={countMissing}
+            readSide={readSide}
+          />
           {match.model_risk && (
             <span
               className="inline-flex items-center gap-1 rounded border border-flag-400/40 px-1.5 py-0.5 font-mono text-[9px] tracking-widest text-flag-400 uppercase"
@@ -1282,123 +1968,65 @@ function CompetitionMark({
   );
 }
 
-function CornersCell({
-  label,
-  title,
-  value,
-  strong,
-}: {
-  label: string;
-  title: string;
-  value: number | null;
-  strong?: boolean;
-}) {
-  return (
-    <span
-      className={`rounded-lg border px-2.5 py-1 ${
-        strong
-          ? "border-turf-400/30 bg-turf-500/10"
-          : "border-line bg-white/[0.02]"
-      }`}
-      title={title}
-    >
-      <span className="font-mono text-[9px] tracking-wide text-mist-500 uppercase">
-        {label}
-      </span>
-      <span
-        className={`ml-2 font-mono tabular-nums ${
-          strong ? "text-sm text-turf-200" : "text-sm text-mist-100"
-        }`}
-      >
-        {value !== null ? value : "-"}
-      </span>
-    </span>
-  );
-}
-
-function Metric({
-  label,
-  icon,
-  hint,
-  value,
-  note,
-  small = false,
-}: {
-  label: string;
-  icon: IconDefinition;
-  hint: string;
-  value: string;
-  note?: string;
-  small?: boolean;
-}) {
-  return (
-    <div className="min-w-0 rounded-lg border border-line bg-ink-950/40 px-2 py-1.5 sm:px-2.5">
-      <p className="flex items-center gap-1.5 font-mono text-[9px] tracking-wide text-mist-500 uppercase">
-        <FontAwesomeIcon icon={icon} className="size-2.5 shrink-0" />
-        <span className="truncate">{label}</span>
-        <Hint text={hint} />
-      </p>
-      <p
-        className={`font-mono tabular-nums ${
-          small ? "text-xs text-mist-300" : "text-sm text-mist-100"
-        }`}
-      >
-        {value}
-      </p>
-      {note ? (
-        <p className="font-mono text-[9px] text-mist-500">{note}</p>
-      ) : null}
-    </div>
-  );
-}
-
-/** Small hover/focus explanation attached to a metric label. */
-function Hint({ text }: { text: string }) {
-  return (
-    <span className="group relative inline-flex shrink-0" tabIndex={0} title={text}>
-      <FontAwesomeIcon
-        icon={faCircleInfo}
-        className="size-2.5 text-mist-500 transition group-hover:text-mist-200 group-focus:text-mist-200"
-      />
-      <span
-        role="tooltip"
-        className="pointer-events-none absolute bottom-full left-1/2 z-30 mb-2 w-56 -translate-x-1/2 rounded-lg border border-line-strong bg-ink-900 p-2.5 text-[10px] leading-relaxed font-normal tracking-normal text-mist-300 normal-case opacity-0 shadow-2xl transition-opacity group-hover:opacity-100 group-focus:opacity-100"
-      >
-        {text}
-      </span>
-    </span>
-  );
-}
-
 function PaceBadge({
   pace,
   line,
   early,
+  noCount,
+  missing,
+  readSide,
 }: {
   pace: LiveCornerMatch["pace"];
   line: number;
   early: boolean;
+  noCount: boolean;
+  missing: boolean;
+  readSide: "over" | "under" | null;
 }) {
+  if (missing) {
+    return (
+      <span className="font-mono text-[10px] tracking-widest text-mist-400 uppercase">
+        corner count missing
+      </span>
+    );
+  }
+  if (noCount) {
+    return (
+      <span className="font-mono text-[10px] tracking-widest text-mist-400 uppercase">
+        0 corners so far
+      </span>
+    );
+  }
   if (early) {
     return (
       <span className="font-mono text-[10px] tracking-widest text-mist-400 uppercase">
-        early pace
+        early read
       </span>
     );
   }
-  if (pace === "above") {
+  if (pace === "above" || pace === "below") {
+    // Pace is only good or bad relative to the side being read: below the rate
+    // supports an under, above it supports an over. With no clear side, both
+    // are neutral.
+    const good =
+      readSide === "under"
+        ? pace === "below"
+        : readSide === "over"
+          ? pace === "above"
+          : null;
+    const tone =
+      good === null
+        ? "text-mist-400"
+        : good
+          ? "text-turf-300"
+          : "text-flag-400";
     return (
-      <span className="flex items-center gap-1.5 font-mono text-[10px] tracking-widest text-turf-300 uppercase">
-        <FontAwesomeIcon icon={faFlag} className="size-2.5" />
-        above the rate needed for {line}
-      </span>
-    );
-  }
-  if (pace === "below") {
-    return (
-      <span className="flex items-center gap-1.5 font-mono text-[10px] tracking-widest text-flag-400 uppercase">
-        <FontAwesomeIcon icon={faTriangleExclamation} className="size-2.5" />
-        below the rate needed for {line}
+      <span className={`flex items-center gap-1.5 font-mono text-[10px] tracking-widest uppercase ${tone}`}>
+        <FontAwesomeIcon
+          icon={good === false ? faTriangleExclamation : faFlag}
+          className="size-2.5"
+        />
+        {pace} the rate needed for {line}
       </span>
     );
   }
@@ -1465,209 +2093,37 @@ function FilterCard({
   );
 }
 
-// fairLine is the standard line nearest the projection, the one a book would
-// hang at even money. It is shown only to explain why no line qualified.
-function fairLine(projected: number): string {
-  return (Math.round(projected * 2) / 2).toFixed(1);
-}
-
-// cornerEdge marks the side that wins more corners per game, but only when both
-// teams have a real sample and the gap is at least one corner. It is a corner
-// edge, not a claim about who wins the match.
-function cornerEdge(match: LiveCornerMatch): "home" | "away" | null {
-  const home = match.home_form;
-  const away = match.away_form;
-  if (!home || !away || home.sample < 3 || away.sample < 3) return null;
-  const gap = home.avg_for - away.avg_for;
-  if (Math.abs(gap) < 1) return null;
-  return gap > 0 ? "home" : "away";
-}
-
-function shortDay(value: string | null) {
-  if (!value) return "-";
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return value;
-  return date.toLocaleDateString("en-GB", { day: "numeric", month: "short" });
-}
-
-const PLAYED_STATUS: Record<string, string> = {
-  won: "text-turf-300",
-  lost: "text-loss-300",
-  void: "text-mist-500",
-  pending: "text-flag-400",
-};
-
-// Who played the leg: the journal stores a bettor per slip, a paper pick is
-// recorded on this board. Unknown stays unknown rather than being attributed.
-const PLAYED_BY: Record<string, { label: string; cls: string }> = {
-  emife: { label: "Emife", cls: "border-flag-400/40 text-flag-400" },
-  oyins: { label: "Oyins", cls: "border-turf-400/40 text-turf-300" },
-  agent: { label: "Agent", cls: "border-line text-mist-300" },
-  paper: { label: "Paper", cls: "border-line text-mist-300" },
-  unknown: { label: "Unlabelled", cls: "border-line text-mist-500" },
-};
-
-// FormPanel shows the last five finished matches that carry a corner count for
-// one team. A missing sample prints as missing, never as zero corners.
-function FormPanel({
-  title,
-  form,
-}: {
-  title: string;
-  form: BoardTeamForm | null;
-}) {
-  const matches = form?.matches ?? [];
+// hasAvailableOdds is true only when a card carries a price you could take now:
+// a fresh capture with at least one line still quoting a decimal odds value. An
+// empty quote list, a suspended market or a stale capture does not count.
+function hasAvailableOdds(match: LiveCornerMatch): boolean {
+  const odds = match.corner_odds;
+  if (!odds || odds.status !== "available" || odds.freshness === "stale") {
+    return false;
+  }
   return (
-    <div className="min-w-0">
-      <p className="truncate font-mono text-[9px] tracking-widest text-mist-500 uppercase">
-        {title}
-      </p>
-      {matches.length === 0 ? (
-        <p className="mt-1 text-[10px] text-mist-500">
-          no finished match with corner data
-        </p>
-      ) : (
-        <>
-          <ul className="mt-1 space-y-0.5 font-mono text-[10px]">
-            {matches.map((item) => (
-              <li key={item.event_id} className="flex items-baseline gap-1.5">
-                <span className="w-11 shrink-0 text-mist-500">
-                  {shortDay(item.date)}
-                </span>
-                <span
-                  className="min-w-0 flex-1 truncate text-mist-300"
-                  title={item.opponent}
-                >
-                  {item.home ? "v" : "@"} {item.opponent}
-                </span>
-                <span className="shrink-0 text-mist-200">
-                  {item.corners_for}-{item.corners_against}
-                </span>
-                <span
-                  className="shrink-0 text-right text-mist-400"
-                  title={
-                    item.first_half_corners != null &&
-                    item.second_half_corners != null
-                      ? `${item.total_corners} corners: ${item.first_half_corners} in the first half, ${item.second_half_corners} in the second`
-                      : `${item.total_corners} corners. No first or second half split was captured for this match.`
-                  }
-                >
-                  {item.total_corners}
-                  {item.first_half_corners != null &&
-                  item.second_half_corners != null ? (
-                    <span className="text-mist-500">
-                      {" "}
-                      ({item.first_half_corners}+{item.second_half_corners})
-                    </span>
-                  ) : null}
-                </span>
-              </li>
-            ))}
-          </ul>
-          <p className="mt-1 font-mono text-[9px] text-mist-500">
-            avg {form?.avg_for.toFixed(1)} for · {form?.avg_total.toFixed(1)} total
-            · {form?.sample} matches
-          </p>
-        </>
-      )}
-    </div>
+    odds.quotes?.some(
+      (quote) => quote.status === "available" && quote.decimal_odds !== null,
+    ) ?? false
   );
 }
 
-// PlayedPanel lists the corner legs already settled or open for this league or
-// either team, so the card shows the selection itself, not just a tally.
-function PlayedPanel({
-  recent,
-}: {
-  recent: Array<{
-    side: "over" | "under";
-    line: number | null;
-    odds: number | null;
-    status: string;
-    date: string | null;
-    scope: "league" | "team" | "match";
-    by?: string;
-    total_corners?: number;
-    first_half_corners?: number;
-    second_half_corners?: number;
-  }>;
-}) {
-  return (
-    <div className="min-w-0">
-      <p className="truncate font-mono text-[9px] tracking-widest text-mist-500 uppercase">
-        your last 5 legs
-      </p>
-      {recent.length === 0 ? (
-        <p className="mt-1 text-[10px] text-mist-500">
-          no linked corner legs on record
-        </p>
-      ) : (
-        <ul className="mt-1 space-y-0.5 font-mono text-[10px]">
-          {recent.map((leg, index) => {
-            const source =
-              PLAYED_BY[leg.by ?? "unknown"] ?? PLAYED_BY.unknown;
-            return (
-              <li
-                key={`${leg.side}-${leg.line}-${index}`}
-                className="space-y-0.5"
-                title={`${leg.side} ${leg.line ?? "-"} · ${leg.status} · ${leg.scope} · played by ${leg.by ?? "unknown"}`}
-              >
-                <div className="flex items-baseline gap-1.5">
-                  <span
-                    className={`flex w-14 shrink-0 items-center gap-1 font-bold uppercase ${
-                      leg.side === "over" ? "text-turf-300" : "text-flag-400"
-                    }`}
-                    title={`${leg.side} ${leg.line ?? ""}`}
-                  >
-                    <FontAwesomeIcon
-                      icon={leg.side === "over" ? faArrowUp : faArrowDown}
-                      className="size-2.5 shrink-0"
-                    />
-                    {leg.side === "over" ? "O" : "U"} {leg.line ?? "-"}
-                  </span>
-                  {leg.odds !== null ? (
-                    <span className="shrink-0 text-mist-300">@{leg.odds}</span>
-                  ) : null}
-                  <span
-                    className={`shrink-0 ${PLAYED_STATUS[leg.status] ?? "text-mist-500"}`}
-                  >
-                    {leg.status}
-                  </span>
-                  <span
-                    className={`ml-auto inline-flex shrink-0 items-center gap-1 rounded border px-1 py-0.5 text-[8px] tracking-wider uppercase ${source.cls}`}
-                  >
-                    <FontAwesomeIcon icon={faUser} className="size-2 shrink-0" />
-                    {source.label}
-                  </span>
-                  <span className="shrink-0 text-mist-500">
-                    {shortDay(leg.date)}
-                  </span>
-                </div>
-                {leg.total_corners !== undefined &&
-                (leg.status === "won" ||
-                  leg.status === "lost" ||
-                  leg.status === "push" ||
-                  leg.status === "void") ? (
-                  <p className="pl-14 font-mono text-[9px] text-mist-500">
-                    final {leg.total_corners} corners
-                    {leg.first_half_corners !== undefined &&
-                    leg.second_half_corners !== undefined
-                      ? ` · 1H ${leg.first_half_corners} · 2H ${leg.second_half_corners}`
-                      : ""}
-                  </p>
-                ) : leg.status === "won" ||
-                  leg.status === "lost" ||
-                  leg.status === "push" ||
-                  leg.status === "void" ? (
-                  <p className="pl-14 font-mono text-[9px] text-mist-500">
-                    no corner count stored for that match
-                  </p>
-                ) : null}
-              </li>
-            );
-          })}
-        </ul>
-      )}
-    </div>
-  );
+// The followed list lives in localStorage; the board request only needs the
+// ids so finished fixtures can be returned with their final corners.
+function readFollowedIds(): number[] {
+  if (typeof window === "undefined") return [];
+  try {
+    const raw = window.localStorage.getItem("oddsvault.corners.following.v1");
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const ids: number[] = [];
+    for (const value of Object.values(parsed)) {
+      const id = Number((value as { eventId?: unknown } | null)?.eventId);
+      if (Number.isFinite(id) && id > 0 && !ids.includes(id)) ids.push(id);
+      if (ids.length === 20) break;
+    }
+    return ids;
+  } catch {
+    return [];
+  }
 }

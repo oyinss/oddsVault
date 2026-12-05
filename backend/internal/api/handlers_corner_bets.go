@@ -210,6 +210,11 @@ type matchBetRecent struct {
 	Total      *int `json:"total_corners,omitempty"`
 	FirstHalf  *int `json:"first_half_corners,omitempty"`
 	SecondHalf *int `json:"second_half_corners,omitempty"`
+	// For a paper pick, the corner count and minute frozen when it was
+	// recorded. They answer "what did I see when I took this?", separate from
+	// the final total above.
+	PickCorners *int `json:"pick_corners,omitempty"`
+	PickMinute  *int `json:"pick_minute,omitempty"`
 }
 
 type journalLegRow struct {
@@ -451,6 +456,7 @@ func (s *Server) paperPicksForBoard(ctx context.Context, matches []liveCornerMat
 	rows, err := s.pool.Query(ctx, `
 		SELECT p.event_id, p.side, p.line, p.odds, p.status,
 		       to_char(p.created_at, 'YYYY-MM-DD'),
+		       p.total_corners, p.minute,
 		       CASE WHEN fin.n = 2 THEN fin.total END,
 		       fh.first_half
 		FROM paper_picks p
@@ -485,7 +491,8 @@ func (s *Server) paperPicksForBoard(ctx context.Context, matches []liveCornerMat
 		var item matchBetRecent
 		var total, firstHalf *int
 		if err := rows.Scan(&eventID, &item.Side, &item.Line, &item.Odds,
-			&item.Status, &item.Date, &total, &firstHalf); err != nil {
+			&item.Status, &item.Date, &item.PickCorners, &item.PickMinute,
+			&total, &firstHalf); err != nil {
 			s.log.ErrorContext(ctx, "scan board paper pick history", "error", err.Error())
 			return out
 		}

@@ -36,15 +36,35 @@ export default function HealthPage() {
               live state still arriving, and what is waiting on a human?
             </p>
           </div>
-          {data && (
-            <button
-              type="button"
-              onClick={() => window.location.reload()}
+          <div className="flex items-center gap-2">
+            <a
+              href="/admin/calibration"
               className="rounded-lg border border-white/10 px-3 py-1.5 text-xs text-mist-300 transition hover:border-white/25 hover:bg-white/5"
             >
-              Refresh
-            </button>
-          )}
+              Model calibration
+            </a>
+            <a
+              href="/admin/reconciliation"
+              className="rounded-lg border border-white/10 px-3 py-1.5 text-xs text-mist-300 transition hover:border-white/25 hover:bg-white/5"
+            >
+              Corner reconciliation
+            </a>
+            <a
+              href="/admin/sources"
+              className="rounded-lg border border-white/10 px-3 py-1.5 text-xs text-mist-300 transition hover:border-white/25 hover:bg-white/5"
+            >
+              Sources
+            </a>
+            {data && (
+              <button
+                type="button"
+                onClick={() => window.location.reload()}
+                className="rounded-lg border border-white/10 px-3 py-1.5 text-xs text-mist-300 transition hover:border-white/25 hover:bg-white/5"
+              >
+                Refresh
+              </button>
+            )}
+          </div>
         </div>
 
         {loading && <LoadingNote label="Reading health…" />}
@@ -95,7 +115,7 @@ export default function HealthPage() {
                   <Fresh
                     key={`${feed.provider}-${feed.job_type}`}
                     seconds={feed.age_seconds}
-                    threshold={feed.job_type.includes("live") ? 900 : 26 * 3600}
+                    threshold={feed.job_type === "sync_corner_odds" ? 120 : feed.job_type.includes("live") ? 900 : 26 * 3600}
                   />,
                 ])}
               />
@@ -136,6 +156,21 @@ export default function HealthPage() {
                   value={String(data.unmatched.bet_legs)}
                 />
               </dl>
+            </Section>
+
+            <Section title="1xBet corner prices" note="Latest captures from the last 24 hours. Unmatched fixtures and unsupported market groups need review; missing prices stay missing.">
+              <Table
+                head={["Provider event", "Fixture", "Identity", "State", "Offers", "Unmapped groups / selections", "Age"]}
+                rows={(data.corner_odds ?? []).map((row) => [
+                  row.provider_event_id,
+                  `${row.home} · ${row.away}`,
+                  row.event_id === null ? "unmatched" : `event ${row.event_id}`,
+                  row.status,
+                  String(row.offers),
+                  String(row.unmapped),
+                  <Fresh key={row.provider_event_id} seconds={Math.max(0, (Date.now() - Date.parse(row.captured_at)) / 1000)} threshold={120} />,
+                ])}
+              />
             </Section>
 
             <Section title="Recent import runs" note="Newest first.">

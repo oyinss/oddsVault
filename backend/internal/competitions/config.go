@@ -20,6 +20,10 @@ type Competition struct {
 	OpenFootballFile     string
 	FotmobLeagueID       int
 	ESPNCode             string
+	// OpenMatchdayFolder is the open-matchday repository folder for historical
+	// results with half-by-half corner splits. Empty means the source does not
+	// cover this competition.
+	OpenMatchdayFolder string
 }
 
 // All is the canonical catalogue. Keep in sync with
@@ -28,23 +32,28 @@ var All = []Competition{
 	{
 		Slug: "premier-league", Name: "Premier League", CountrySlug: "england",
 		Timezone: "Europe/London", FootballDataDivision: "E0", OpenFootballFile: "en.1.json", FotmobLeagueID: 47,
+		OpenMatchdayFolder: "ENG_1_premier-league",
 	},
 	{
 		Slug: "la-liga", Name: "La Liga", CountrySlug: "spain",
 		Timezone: "Europe/Madrid", FootballDataDivision: "SP1", OpenFootballFile: "es.1.json", FotmobLeagueID: 87,
+		OpenMatchdayFolder: "ESP_1_la-liga",
 	},
 	{
 		Slug: "serie-a", Name: "Serie A", CountrySlug: "italy",
 		Timezone: "Europe/Rome", FootballDataDivision: "I1", OpenFootballFile: "it.1.json", FotmobLeagueID: 55,
+		OpenMatchdayFolder: "ITA_1_serie-a",
 	},
 	{
 		Slug: "bundesliga", Name: "Bundesliga", CountrySlug: "germany",
 		Timezone: "Europe/Berlin", FootballDataDivision: "D1", OpenFootballFile: "de.1.json", FotmobLeagueID: 54,
+		OpenMatchdayFolder: "GER_1_bundesliga",
 	},
 	{
 		Slug: "ligue-1", Name: "Ligue 1", CountrySlug: "france",
 		Timezone: "Europe/Paris", FootballDataDivision: "F1", OpenFootballFile: "fr.1.json",
 		FotmobLeagueID: 53, ESPNCode: "fra.1",
+		OpenMatchdayFolder: "FRA_1_ligue-1",
 	},
 	{
 		// Cup coverage exists only to identify bets placed on it. It is not in

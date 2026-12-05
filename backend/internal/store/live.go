@@ -308,6 +308,21 @@ func (im *Importer) RefreshLiveState(ctx context.Context, eventID int64, provide
 	return nil
 }
 
+// RefreshLiveOdds updates the 1X2 prices on an existing live state. A nil
+// price keeps the previous one, so a feed gap cannot erase a captured price.
+func (im *Importer) RefreshLiveOdds(ctx context.Context, eventID int64, home, draw, away *float64) error {
+	_, err := im.pool.Exec(ctx, `
+		UPDATE event_live_states
+		SET home_odds = COALESCE($2, home_odds),
+		    draw_odds = COALESCE($3, draw_odds),
+		    away_odds = COALESCE($4, away_odds)
+		WHERE event_id = $1`, eventID, home, draw, away)
+	if err != nil {
+		return fmt.Errorf("refresh live odds: %w", err)
+	}
+	return nil
+}
+
 // LinkProviderID attaches a provider id to an existing event without creating
 // one, used when discovery recognises a fixture another provider already owns.
 func (im *Importer) LinkProviderID(ctx context.Context, eventID int64, provider, providerEventID string, startUTC time.Time, status string) error {
@@ -321,6 +336,65 @@ func (im *Importer) LinkProviderID(ctx context.Context, eventID int64, provider,
 		eventID, provider, providerEventID, startUTC, status)
 	if err != nil {
 		return fmt.Errorf("link provider id: %w", err)
+	}
+	return nil
+}
+
+// FinalizeExistingEvent marks an event we already track as finished from a
+// provider full-time response. It links the provider id and records the result,
+// but never creates an event: identity must already exist. This is the path for
+// a fixture the bookmaker dropped at full time and an aggregator still has.
+func (im *Importer) FinalizeExistingEvent(ctx context.Context, eventID int64, provider, providerEventID string, startUTC time.Time, home, away *int) error {
+	if home == nil || away == nil {
+		return fmt.Errorf("finalize event: both scores are required")
+	}
+	tx, err := im.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("finalize event: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO event_provider_ids
+			(event_id, provider, provider_event_id, observed_start_time, observed_status, match_method)
+		VALUES ($1, $2, $3, $4, 'finished', 'team_date_match')
+		ON CONFLICT (provider, provider_event_id) DO UPDATE SET
+			event_id = EXCLUDED.event_id,
+			observed_start_time = EXCLUDED.observed_start_time,
+			observed_status = EXCLUDED.observed_status`,
+		eventID, provider, providerEventID, startUTC); err != nil {
+		return fmt.Errorf("finalize event link: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `UPDATE events SET status = 'finished' WHERE id = $1`, eventID); err != nil {
+		return fmt.Errorf("finalize event status: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO event_live_states
+			(event_id, provider, status, home_score, away_score, captured_at)
+		VALUES ($1, $2, 'finished', $3, $4, now())
+		ON CONFLICT (event_id) DO UPDATE SET
+			provider = EXCLUDED.provider,
+			status = 'finished',
+			home_score = EXCLUDED.home_score,
+			away_score = EXCLUDED.away_score,
+			captured_at = now()`,
+		eventID, provider, home, away); err != nil {
+		return fmt.Errorf("finalize event live state: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO event_results
+			(event_id, home_score, away_score, provider)
+		VALUES ($1, $2, $3, $4)
+		ON CONFLICT (event_id) DO UPDATE SET
+			home_score = EXCLUDED.home_score,
+			away_score = EXCLUDED.away_score,
+			provider = EXCLUDED.provider,
+			captured_at = now()`,
+		eventID, home, away, provider); err != nil {
+		return fmt.Errorf("finalize event result: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("finalize event commit: %w", err)
 	}
 	return nil
 }

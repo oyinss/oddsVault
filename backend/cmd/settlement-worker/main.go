@@ -67,7 +67,16 @@ func runOnce() error {
 	if _, err := engine.SettleModelBets(ctx); err != nil {
 		return err
 	}
-	_, err = store.NewImporter(pool, logger).SettlePaperPicks(ctx)
+	importer := store.NewImporter(pool, logger)
+	if _, err := importer.SettlePaperPicks(ctx); err != nil {
+		return err
+	}
+	if _, err := importer.SettlePaperSlips(ctx); err != nil {
+		return err
+	}
+	// Fill period and full-time outcomes for finished fixtures that have a
+	// cached terminal payload, whether or not a pick exists on them.
+	_, err = importer.SyncCornerOutcomes(ctx)
 	return err
 }
 
@@ -98,10 +107,32 @@ func buildJobs(_ context.Context, pool *pgxpool.Pool, log *slog.Logger, _ config
 			},
 		},
 		{
+			Name:  "settle_paper_slips",
+			Every: 5 * time.Minute,
+			Run: func(ctx context.Context) error {
+				settled, err := importer.SettlePaperSlips(ctx)
+				if err != nil {
+					return err
+				}
+				if settled > 0 {
+					log.Info("paper slips settled", slog.Int64("changes", settled))
+				}
+				return nil
+			},
+		},
+		{
 			Name:  "settle_model_bets",
 			Every: 10 * time.Minute,
 			Run: func(ctx context.Context) error {
 				_, err := engine.SettleModelBets(ctx)
+				return err
+			},
+		},
+		{
+			Name:  "sync_corner_outcomes",
+			Every: 15 * time.Minute,
+			Run: func(ctx context.Context) error {
+				_, err := importer.SyncCornerOutcomes(ctx)
 				return err
 			},
 		},

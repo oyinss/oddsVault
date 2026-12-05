@@ -178,17 +178,19 @@ func TestJournalAcceptsConfiguredToken(t *testing.T) {
 	}
 }
 
-func TestJournalOpenWhenTokenNotConfigured(t *testing.T) {
+func TestJournalRequiresSessionWithoutToken(t *testing.T) {
+	// The passphrase gate is gone; a signed-in user token is the only browser
+	// way in, even when no script token is configured.
 	rec := httptest.NewRecorder()
 	newTestServer().Handler().ServeHTTP(
 		rec, httptest.NewRequest(http.MethodGet, "/api/v1/my-bets", nil))
 
-	if rec.Code != http.StatusServiceUnavailable {
-		t.Fatalf("expected 503 without a token requirement, got %d", rec.Code)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without a session, got %d", rec.Code)
 	}
 }
 
-func TestJournalAllowsConfiguredDevOrigin(t *testing.T) {
+func TestJournalOriginDoesNotBypassAuthentication(t *testing.T) {
 	server := New(Options{
 		Logger:             slog.New(slog.DiscardHandler),
 		Env:                "development",
@@ -197,14 +199,13 @@ func TestJournalAllowsConfiguredDevOrigin(t *testing.T) {
 		CORSAllowedOrigins: []string{"http://localhost:3000"},
 	})
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/my-bets", nil)
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/admin/journal/import-json", nil)
 	req.Header.Set("Origin", "http://localhost:3000")
 	rec := httptest.NewRecorder()
 	server.Handler().ServeHTTP(rec, req)
 
-	// No database: reaching the handler returns 503, proving auth passed.
-	if rec.Code != http.StatusServiceUnavailable {
-		t.Fatalf("expected 503 for an allowed dev origin, got %d", rec.Code)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for an unauthenticated allowed origin, got %d", rec.Code)
 	}
 }
 

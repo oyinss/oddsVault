@@ -4,7 +4,9 @@ import Link from "next/link";
 import { useState } from "react";
 
 import { SiteHeader } from "@/components/site-header";
+import { userAuthHeader } from "@/lib/auth-token";
 import { API_BASE_URL } from "@/lib/api";
+import { useAuthUser } from "@/features/auth/use-auth-user";
 
 type ImportResult = {
   ok: boolean;
@@ -18,6 +20,7 @@ export default function JournalImportPage() {
   const [json, setJson] = useState("");
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<ImportResult | null>(null);
+  const { user, ready } = useAuthUser();
 
   async function uploadScreenshots() {
     if (files.length === 0) return;
@@ -28,7 +31,7 @@ export default function JournalImportPage() {
       for (const file of files) form.append("files", file);
       const res = await fetch(
         `${API_BASE_URL}/api/v1/admin/journal/import-screenshots`,
-        { method: "POST", body: form },
+        { method: "POST", body: form, headers: userAuthHeader() },
       );
       setResult((await res.json()) as ImportResult);
     } catch (error) {
@@ -44,7 +47,7 @@ export default function JournalImportPage() {
     try {
       const res = await fetch(`${API_BASE_URL}/api/v1/admin/journal/import-json`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...userAuthHeader() },
         body: json,
       });
       setResult((await res.json()) as ImportResult);
@@ -53,6 +56,40 @@ export default function JournalImportPage() {
     } finally {
       setBusy(false);
     }
+  }
+
+  if (!ready) {
+    return (
+      <>
+        <SiteHeader />
+        <main className="mx-auto max-w-3xl px-6 py-12">
+          <p className="text-sm text-mist-400">Loading…</p>
+        </main>
+      </>
+    );
+  }
+
+  if (user?.role !== "superadmin") {
+    return (
+      <>
+        <SiteHeader />
+        <main className="mx-auto max-w-3xl px-6 py-12">
+          <p className="font-mono text-[11px] tracking-widest text-turf-300 uppercase">
+            Admin · Journal
+          </p>
+          <h1 className="mt-2 text-3xl font-bold tracking-tight">Access denied</h1>
+          <p className="mt-2 max-w-xl text-sm leading-relaxed text-mist-400">
+            This page is only available to the superadmin account.
+          </p>
+          <Link
+            href="/"
+            className="mt-4 inline-flex rounded-lg border border-white/10 px-3 py-1.5 text-xs text-mist-200 transition hover:border-white/25 hover:bg-white/5"
+          >
+            Go home
+          </Link>
+        </main>
+      </>
+    );
   }
 
   return (

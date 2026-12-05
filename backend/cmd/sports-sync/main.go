@@ -35,14 +35,20 @@ func main() {
 	corners := flag.Bool("corners", false, "refresh live corner counts once and exit")
 	allLive := flag.Bool("alllive", false, "import every live soccer fixture once and exit")
 	fotmob := flag.Bool("fotmob", false, "refresh live corners from FotMob once and exit")
+	finishedCorners := flag.Bool("finished-corners", false, "close out finished matches with final corners once and exit")
+	settlePending := flag.Bool("settle-pending", false, "look for final evidence for every pending paper pick once and exit")
+	reconcile := flag.Bool("reconcile", false, "reconcile finished fixtures with unresolved corner picks once and exit")
 	cornerForm := flag.Bool("corner-form", false, "backfill recent corner history for board teams once and exit")
 	attack := flag.Bool("attack", false, "backfill goal minutes and attacking stats once and exit")
 	onexbetFlag := flag.Bool("onexbet", false, "import 1xBet live football once and exit")
+	onexbetOdds := flag.Bool("onexbet-odds", false, "capture 1xBet full-match corner odds once and exit")
 	logos := flag.Bool("logos", false, "resolve missing team badges once and exit")
 	flag.Parse()
 
 	var err error
 	switch {
+	case *onexbetOdds:
+		err = runOnexbetOnce(true)
 	case *cornerForm:
 		err = runCornerFormOnce()
 	case *attack:
@@ -50,7 +56,13 @@ func main() {
 	case *logos:
 		err = runLogosOnce()
 	case *onexbetFlag:
-		err = runOnexbetOnce()
+		err = runOnexbetOnce(false)
+	case *settlePending:
+		err = runSettlePendingOnce()
+	case *reconcile:
+		err = runReconcileOnce()
+	case *finishedCorners:
+		err = runFinishedCornersOnce()
 	case *fotmob:
 		err = runFotmobOnce()
 	case *allLive:
@@ -161,7 +173,7 @@ func runLogosOnce() error {
 }
 
 // runOnexbetOnce imports the live football feed from 1xBet once.
-func runOnexbetOnce() error {
+func runOnexbetOnce(odds bool) error {
 	cfg, err := config.Load("oddsvault-sports-sync")
 	if err != nil {
 		return err
@@ -186,6 +198,9 @@ func runOnexbetOnce() error {
 		store.NewImporter(pool, logger),
 		logger,
 	)
+	if odds {
+		return football.RunOnexbetCornerOdds(ctx)
+	}
 	return football.RunOnexbetLive(ctx)
 }
 
@@ -216,6 +231,93 @@ func runFotmobOnce() error {
 		logger,
 	)
 	return football.RunFotmobLive(ctx)
+}
+
+// runSettlePendingOnce looks for final evidence for every pending paper pick.
+func runSettlePendingOnce() error {
+	cfg, err := config.Load("oddsvault-sports-sync")
+	if err != nil {
+		return err
+	}
+	logger := logging.New(cfg.Env, cfg.LogLevel)
+	slog.SetDefault(logger)
+
+	ctx, cancel := context.WithTimeout(context.Background(), cfg.JobTimeout)
+	defer cancel()
+
+	pool, err := database.Open(ctx, cfg.DatabaseURL)
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
+	if err := database.Ping(ctx, pool, cfg.ConnectTimeout); err != nil {
+		return fmt.Errorf("database unreachable: %w", err)
+	}
+
+	football := syncjob.NewFootball(
+		providers.NewClient(pool, logger, "OddsVault/0.1 (research)"),
+		store.NewImporter(pool, logger),
+		logger,
+	)
+	return football.RunSettlePendingPicks(ctx)
+}
+
+// runReconcileOnce retries every finished fixture with an unresolved pick.
+func runReconcileOnce() error {
+	cfg, err := config.Load("oddsvault-sports-sync")
+	if err != nil {
+		return err
+	}
+	logger := logging.New(cfg.Env, cfg.LogLevel)
+	slog.SetDefault(logger)
+
+	ctx, cancel := context.WithTimeout(context.Background(), cfg.JobTimeout)
+	defer cancel()
+
+	pool, err := database.Open(ctx, cfg.DatabaseURL)
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
+	if err := database.Ping(ctx, pool, cfg.ConnectTimeout); err != nil {
+		return fmt.Errorf("database unreachable: %w", err)
+	}
+
+	football := syncjob.NewFootball(
+		providers.NewClient(pool, logger, "OddsVault/0.1 (research)"),
+		store.NewImporter(pool, logger),
+		logger,
+	)
+	return football.RunCornerReconciliation(ctx)
+}
+
+// runFinishedCornersOnce closes out finished tracked matches with final corners.
+func runFinishedCornersOnce() error {
+	cfg, err := config.Load("oddsvault-sports-sync")
+	if err != nil {
+		return err
+	}
+	logger := logging.New(cfg.Env, cfg.LogLevel)
+	slog.SetDefault(logger)
+
+	ctx, cancel := context.WithTimeout(context.Background(), cfg.JobTimeout)
+	defer cancel()
+
+	pool, err := database.Open(ctx, cfg.DatabaseURL)
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
+	if err := database.Ping(ctx, pool, cfg.ConnectTimeout); err != nil {
+		return fmt.Errorf("database unreachable: %w", err)
+	}
+
+	football := syncjob.NewFootball(
+		providers.NewClient(pool, logger, "OddsVault/0.1 (research)"),
+		store.NewImporter(pool, logger),
+		logger,
+	)
+	return football.RunFinishedCorners(ctx)
 }
 
 // runCornerFormOnce fills recent corner history for the teams on the board.
@@ -432,13 +534,33 @@ func buildJobs(_ context.Context, pool *pgxpool.Pool, log *slog.Logger, cfg conf
 		},
 		{
 			Name:  "sync_onexbet_live",
-			Every: 3 * time.Minute,
+			Every: time.Minute,
 			Run:   football.RunOnexbetLive,
+		},
+		{
+			Name:  "sync_onexbet_corner_odds",
+			Every: time.Minute,
+			Run:   football.RunOnexbetCornerOdds,
 		},
 		{
 			Name:  "sync_fotmob_corners",
 			Every: 2 * time.Minute,
 			Run:   football.RunFotmobLive,
+		},
+		{
+			Name:  "sync_finished_corners",
+			Every: 5 * time.Minute,
+			Run:   football.RunFinishedCorners,
+		},
+		{
+			Name:  "reconcile_corner_picks",
+			Every: 5 * time.Minute,
+			Run:   football.RunCornerReconciliation,
+		},
+		{
+			Name:  "settle_pending_picks",
+			Every: 30 * time.Minute,
+			Run:   football.RunSettlePendingPicks,
 		},
 		{
 			Name:  "sync_live_corners",

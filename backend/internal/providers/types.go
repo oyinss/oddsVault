@@ -46,6 +46,10 @@ type Fixture struct {
 
 	// Odds are optional closing prices supplied by the same source.
 	Odds []OddsQuote
+
+	// Corners is the full-time corner pair when the source publishes one. It
+	// stays nil when the source has no corner column, never 0-0.
+	Corners *CornerPair
 }
 
 // OddsQuote is one price observed for one selection.

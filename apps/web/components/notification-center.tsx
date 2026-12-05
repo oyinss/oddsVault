@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import Link from "next/link";
 import {
   faBell,
   faBellSlash,
@@ -10,6 +11,7 @@ import {
 } from "@fortawesome/free-solid-svg-icons";
 import { FontAwesomeIcon } from "@fortawesome/react-fontawesome";
 
+import { getPaperSlips } from "@/lib/api";
 import {
   ALERT_EVENT,
   clearAlerts,
@@ -30,6 +32,7 @@ export function NotificationCenter({
   variant?: "sidebar" | "mobile";
 }) {
   const [alerts, setAlerts] = useState<CornerAlert[]>([]);
+  const [gameCounts, setGameCounts] = useState({ pending: 0, needsData: 0 });
   const [open, setOpen] = useState(false);
   const panelRef = useRef<HTMLDivElement>(null);
 
@@ -45,6 +48,44 @@ export function NotificationCenter({
     return () => {
       window.removeEventListener(ALERT_EVENT, refresh);
       window.removeEventListener("storage", onStorage);
+    };
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    let loading = false;
+
+    const refreshGameCounts = async () => {
+      if (loading) return;
+      loading = true;
+      try {
+        const result = await getPaperSlips(500);
+        if (!active) return;
+        const counts = result.slips.reduce(
+          (total, slip) => {
+            for (const leg of slip.legs) {
+              if (leg.status === "pending") total.pending += 1;
+              if (leg.status === "needs_data") total.needsData += 1;
+            }
+            return total;
+          },
+          { pending: 0, needsData: 0 },
+        );
+        setGameCounts(counts);
+      } catch {
+        // Keep the last fetched counts when a refresh temporarily fails.
+      } finally {
+        loading = false;
+      }
+    };
+
+    void refreshGameCounts();
+    const timer = window.setInterval(refreshGameCounts, 30_000);
+    window.addEventListener("focus", refreshGameCounts);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+      window.removeEventListener("focus", refreshGameCounts);
     };
   }, []);
 
@@ -65,6 +106,17 @@ export function NotificationCenter({
   }, [open]);
 
   const unread = alerts.filter((alert) => !alert.seen).length;
+  const gameAttentionCount = gameCounts.pending + gameCounts.needsData;
+  const gameAttentionLabel = [
+    gameCounts.pending > 0
+      ? String(gameCounts.pending) + " pending " + (gameCounts.pending === 1 ? "game" : "games")
+      : null,
+    gameCounts.needsData > 0
+      ? String(gameCounts.needsData) + (gameCounts.needsData === 1 ? " game needs" : " games need") + " data"
+      : null,
+  ]
+    .filter(Boolean)
+    .join(" · ");
 
   function toggle() {
     const next = !open;
@@ -80,18 +132,22 @@ export function NotificationCenter({
       : "absolute top-12 right-0 z-50 w-80";
 
   return (
-    <div className="relative" ref={panelRef}>
+    <div
+      className={`relative flex items-center gap-1 ${variant === "sidebar" ? "w-full" : ""}`}
+      ref={panelRef}
+    >
       <button
         type="button"
         onClick={toggle}
+        aria-description={gameAttentionLabel || undefined}
         aria-label={`Corner alerts${unread > 0 ? `, ${unread} unread` : ""}`}
         aria-expanded={open}
-        title="Corner alerts"
-        className={`flex w-full items-center gap-3 rounded-lg px-3 py-2 text-sm font-semibold transition ${
+        title={gameAttentionLabel || "Corner alerts"}
+        className={`flex items-center gap-3 rounded-lg px-3 py-2 text-sm font-semibold transition ${
           open
             ? "bg-turf-500/10 text-turf-300"
             : "text-mist-200 hover:bg-raised hover:text-mist-100"
-        } ${variant === "mobile" ? "w-auto border border-line px-2.5" : ""}`}
+        } ${variant === "mobile" ? "w-auto border border-line px-2.5" : "flex-1"}`}
       >
         <span className="relative">
           <FontAwesomeIcon icon={faBell} className="size-3.5 opacity-80" />
@@ -103,6 +159,18 @@ export function NotificationCenter({
         </span>
         {variant === "sidebar" && <span>Alerts</span>}
       </button>
+
+      {gameAttentionCount > 0 && (
+        <Link
+          href="/my-bets/?view=slips"
+          onClick={() => setOpen(false)}
+          aria-label={`Review ${gameAttentionLabel} in paper slips`}
+          title={gameAttentionLabel}
+          className="inline-flex min-w-5 shrink-0 items-center justify-center rounded-full bg-flag-400 px-1.5 font-mono text-[10px] font-bold leading-5 text-ink-950 transition hover:bg-flag-300 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-flag-300"
+        >
+          {gameAttentionCount}
+        </Link>
+      )}
 
       {open && (
         <div
@@ -134,11 +202,29 @@ export function NotificationCenter({
             </div>
           </div>
 
+          {gameAttentionCount > 0 && (
+            <div className="border-b border-line bg-flag-400/[0.04] px-3 py-2.5">
+              <p className="font-mono text-[10px] tracking-widest text-flag-300 uppercase">
+                Games needing attention
+              </p>
+              <p className="mt-1 text-xs font-semibold text-mist-100">
+                {gameAttentionLabel}
+              </p>
+              <Link
+                href="/my-bets/?view=slips"
+                onClick={() => setOpen(false)}
+                className="mt-1 inline-flex text-[11px] text-turf-300 hover:text-turf-200"
+              >
+                Review paper slips
+              </Link>
+            </div>
+          )}
+
           {alerts.length === 0 ? (
             <div className="px-3 py-4">
               <p className="flex items-center gap-2 text-xs text-mist-300">
                 <FontAwesomeIcon icon={faBellSlash} className="size-3 text-mist-500" />
-                No alerts yet.
+                No corner alerts yet.
               </p>
               <p className="mt-1 text-[11px] leading-relaxed text-mist-500">
                 Open the corners board and use the bell on a match. Alerts fire

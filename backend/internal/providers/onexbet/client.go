@@ -5,8 +5,8 @@
 // undocumented: one request per poll returns every live event with its clock,
 // score and statistics, which keeps the load on their gateway low.
 //
-// Market prices live behind per-event calls and are not part of this adapter
-// yet. Nothing here invents a price.
+// Market prices live behind per-event calls; FetchCornerOdds reads only the
+// explicitly identified full-match corner markets. Nothing invents a price.
 package onexbet
 
 import (
@@ -24,7 +24,9 @@ const liveFeedURL = "https://1xbet.ng/service-api/LiveFeed/Get1x2_VZip"
 
 // Client fetches 1xBet live data.
 type Client struct {
-	http *providers.Client
+	http interface {
+		Get(context.Context, providers.Request) (providers.Result, error)
+	}
 }
 
 // New returns a 1xBet adapter.
@@ -45,13 +47,19 @@ type Event struct {
 	AwayScore       *int
 	HomeCorners     *int
 	AwayCorners     *int
-	HomeLogoURL     string
-	AwayLogoURL     string
-	LeagueLogoURL   string
+	// 1X2 live prices from the same feed. The shorter home/away price is the
+	// market's favourite, useful when a team has no corner history.
+	HomeOdds      *float64
+	DrawOdds      *float64
+	AwayOdds      *float64
+	HomeLogoURL   string
+	AwayLogoURL   string
+	LeagueLogoURL string
 }
 
 type payload struct {
-	Value []struct {
+	Success bool `json:"Success"`
+	Value   []struct {
 		ID       int64    `json:"I"`
 		Name     int64    `json:"N"`
 		League   string   `json:"L"`
@@ -63,7 +71,12 @@ type payload struct {
 		AwayIMG  []string `json:"O2IMG"`
 		ChampIMG string   `json:"CHIMG"`
 		Start    int64    `json:"S"`
-		SC       struct {
+		E        []struct {
+			T int     `json:"T"`
+			G int     `json:"G"`
+			C float64 `json:"C"`
+		} `json:"E"`
+		SC struct {
 			FS struct {
 				S1 *int `json:"S1"`
 				S2 *int `json:"S2"`
@@ -111,6 +124,9 @@ func (c *Client) FetchLive(ctx context.Context) ([]Event, error) {
 	if err := json.Unmarshal(res.Body, &doc); err != nil {
 		return nil, fmt.Errorf("1xbet: decode live feed: %w", err)
 	}
+	if !doc.Success {
+		return nil, fmt.Errorf("1xbet: live feed reported an unsuccessful response")
+	}
 
 	out := make([]Event, 0, len(doc.Value))
 	for _, raw := range doc.Value {
@@ -135,20 +151,16 @@ func (c *Client) FetchLive(ctx context.Context) ([]Event, error) {
 		event.AwayLogoURL = teamLogoURL(raw.AwayIMG)
 		event.LeagueLogoURL = champLogoURL(raw.ChampIMG)
 
+		live := raw.SC.TS > 0 || strings.TrimSpace(raw.SC.SLS) != ""
 		// Some events report the score per period only.
 		if event.HomeScore == nil && event.AwayScore == nil {
 			event.HomeScore, event.AwayScore = periodScore(raw.SC.PS)
 		}
-		// The feed omits a side that has not scored. A published scoreline
-		// implies 0 for the missing side, which is not the same as no score.
-		if event.HomeScore == nil && event.AwayScore != nil {
-			zero := 0
-			event.HomeScore = &zero
-		}
-		if event.AwayScore == nil && event.HomeScore != nil {
-			zero := 0
-			event.AwayScore = &zero
-		}
+		// A live football feed omits the scoreline while it is 0-0. An empty
+		// full-time and period block on a match the provider has already
+		// started is a goalless score, not a missing score; leaving both nil
+		// hid the 0-0 from the board while the corner count was shown.
+		event.HomeScore, event.AwayScore = normalizeScore(event.HomeScore, event.AwayScore, live)
 
 		switch {
 		case strings.Contains(strings.ToLower(raw.SC.CPS), "finish"):
@@ -166,6 +178,23 @@ func (c *Client) FetchLive(ctx context.Context) ([]Event, error) {
 				}
 				event.HomeCorners = parseStat(stat.S1)
 				event.AwayCorners = parseStat(stat.S2)
+			}
+		}
+
+		// Group 1 is the 1X2 market: T=1 home, T=2 draw, T=3 away. Other
+		// groups are totals and handicaps and are left alone.
+		for _, odd := range raw.E {
+			if odd.G != 1 || odd.C <= 1 {
+				continue
+			}
+			price := odd.C
+			switch odd.T {
+			case 1:
+				event.HomeOdds = &price
+			case 2:
+				event.DrawOdds = &price
+			case 3:
+				event.AwayOdds = &price
 			}
 		}
 
@@ -235,4 +264,26 @@ func parseStat(raw string) *int {
 		return nil
 	}
 	return &value
+}
+
+// normalizeScore turns the feed's omitted sides into the score it implies.
+// A live match with no full-time or period score is 0-0; a missing side next to
+// a scored side is 0. A scheduled match with no score stays unknown.
+func normalizeScore(home, away *int, live bool) (*int, *int) {
+	if home == nil && away == nil {
+		if !live {
+			return nil, nil
+		}
+		zero := 0
+		return &zero, &zero
+	}
+	if home == nil {
+		zero := 0
+		home = &zero
+	}
+	if away == nil {
+		zero := 0
+		away = &zero
+	}
+	return home, away
 }

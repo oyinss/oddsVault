@@ -1,3 +1,5 @@
+import { userAuthHeader } from "@/lib/auth-token";
+
 /**
  * Prefix the browser uses for every API read.
  *
@@ -78,17 +80,31 @@ export type EventList =
   | { ok: true; events: EventItem[] }
   | { ok: false; error: string };
 
-const REQUEST_TIMEOUT_MS = 4000;
+const REQUEST_TIMEOUT_MS = 12000;
 
 async function getJSON<T>(path: string): Promise<T> {
-  const res = await fetch(`${API_BASE_URL}${path}`, {
-    cache: "no-store",
-    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-  });
-  if (!res.ok) {
-    throw new Error(`HTTP ${res.status}`);
+  // One retry, but only for a transport failure or a timeout. An HTTP error is
+  // a real answer from the API and is not repeated; the board would wait
+  // longer for the same result. The live board is a 200 KB payload that goes
+  // through the tunnel and the Pages proxy, so a 4 second cutoff was aborting
+  // loads that were merely slow, and the page reported "Failed to fetch".
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      const res = await fetch(`${API_BASE_URL}${path}`, {
+        cache: "no-store",
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      });
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
+      }
+      return (await res.json()) as T;
+    } catch (error) {
+      const httpError =
+        error instanceof Error && error.message.startsWith("HTTP ");
+      if (attempt > 0 || httpError) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 400));
+    }
   }
-  return (await res.json()) as T;
 }
 
 /**
@@ -263,13 +279,28 @@ export type BetSummary = {
   pending: number;
 };
 
+// The journal is behind the account login, so the request carries the user's
+// bearer token. A 401 means "you are not signed in", which the page shows as
+// a sign-in card rather than a generic error.
 export async function getMyBets(): Promise<
-  { ok: true; summary: BetSummary; bets: PersonalBet[] } | { ok: false; error: string }
+  | { ok: true; summary: BetSummary; bets: PersonalBet[] }
+  | { ok: false; error: string; needsSignIn?: boolean }
 > {
   try {
-    const body = await getJSON<{ summary: BetSummary; bets: PersonalBet[] }>(
-      "/api/v1/my-bets",
-    );
+    const res = await fetch(`${API_BASE_URL}/api/v1/my-bets`, {
+      cache: "no-store",
+      headers: userAuthHeader(),
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    });
+    if (res.status === 401) {
+      return {
+        ok: false,
+        error: "Sign in to read the journal.",
+        needsSignIn: true,
+      };
+    }
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const body = (await res.json()) as { summary: BetSummary; bets: PersonalBet[] };
     return { ok: true, summary: body.summary, bets: body.bets };
   } catch (error) {
     return {
@@ -491,9 +522,12 @@ export async function getBetInsights(
   minSample: number,
 ): Promise<BetInsights | null> {
   try {
-    return await getJSON<BetInsights>(
-      `/api/v1/my-bets/insights?min_sample=${minSample}`,
+    const res = await fetch(
+      `${API_BASE_URL}/api/v1/my-bets/insights?min_sample=${minSample}`,
+      { cache: "no-store", headers: userAuthHeader() },
     );
+    if (!res.ok) return null;
+    return (await res.json()) as BetInsights;
   } catch {
     return null;
   }
@@ -524,7 +558,16 @@ export async function getHomeSummary(
 }
 
 export type LiveCornerMatch = {
+  corner_odds?: {
+    bookmaker: string;
+    captured_at: string | null;
+    status: "available" | "unavailable" | "suspended" | "needs_data";
+    freshness: "fresh" | "stale" | "unknown";
+    quotes: Array<{ line: number; side: "over" | "under"; decimal_odds: number | null; status: "available" | "unavailable" | "suspended" }>;
+  } | null;
   event_id: number;
+  event_status: string;
+  competition_id: number;
   competition: string;
   competition_slug: string;
   competition_country: string | null;
@@ -534,6 +577,11 @@ export type LiveCornerMatch = {
   away: { id: number; name: string; crest_url: string | null };
   home_score: number | null;
   away_score: number | null;
+  // 1X2 live prices from the 1xBet feed; the shorter home/away price is the
+  // market's favourite.
+  home_odds: number | null;
+  draw_odds: number | null;
+  away_odds: number | null;
   clock: string;
   minute: number | null;
   home_corners: number | null;
@@ -554,6 +602,9 @@ export type LiveCornerMatch = {
   needed_per_minute: number | null;
   captured_at: string | null;
   pace: "above" | "below" | "on_pace" | "unknown";
+  pace_line: number | null;
+  prior_total: number | null;
+  prior_source?: "team_form" | "neutral";
   paper_picks?: Array<{
     id: number;
     side: "over" | "under";
@@ -586,6 +637,8 @@ export type LiveCornerMatch = {
       total_corners?: number;
       first_half_corners?: number;
       second_half_corners?: number;
+      pick_corners?: number;
+      pick_minute?: number;
     }>;
   } | null;
   home_form?: BoardTeamForm | null;
@@ -595,6 +648,31 @@ export type LiveCornerMatch = {
   // Chance the match finishes above each half line, from the projection's
   // Poisson assumption. Compare with the price before playing anything.
   model_over?: Record<string, number>;
+  // The bookmaker's own identifiers, present when the fixture is matched to
+  // 1xBet, used to open the same match on their site.
+  onexbet_league_id?: number | null;
+  onexbet_event_id?: string | null;
+};
+
+// BestPick is the board's strongest priced line by model probability. The
+// sample size travels with the percentage so a thin read is never hidden.
+export type BestPick = {
+  event_id: number;
+  competition: string;
+  home: string;
+  away: string;
+  kickoff: string;
+  side: "over" | "under";
+  line: number;
+  odds: number;
+  model_probability: number;
+  form_sample: number;
+  prior_source: string;
+  minute: number | null;
+  total_corners: number | null;
+  price_captured_at: string | null;
+  freshness: string;
+  model_risk: boolean;
 };
 
 export type LiveCorners = {
@@ -603,6 +681,7 @@ export type LiveCorners = {
   sort: string;
   count: number;
   matches: LiveCornerMatch[];
+  best_picks?: BestPick[];
 };
 
 export type CornerFormMatch = {
@@ -664,6 +743,9 @@ export type CornerMetrics = {
   needed_per_minute: number | null;
   captured_at: string | null;
   pace: "above" | "below" | "on_pace" | "unknown";
+  pace_line: number | null;
+  prior_total: number | null;
+  prior_source?: "team_form" | "neutral";
   paper_picks?: Array<{
     side: "over" | "under";
     line: number;
@@ -778,6 +860,23 @@ export async function getCornerContext(
   }
 }
 
+// The same card payload the board renders, for one live fixture. The detail
+// page uses it so the snapshot above the extra sections is the board's view,
+// not a second implementation of it.
+export async function getLiveCornerMatch(
+  id: string | number,
+  line: number,
+): Promise<LiveCornerMatch | null> {
+  try {
+    const body = await getJSON<{ match: LiveCornerMatch }>(
+      `/api/v1/corners/live/${id}?line=${line}`,
+    );
+    return body.match ?? null;
+  } catch {
+    return null;
+  }
+}
+
 export type CornerSort =
   | "remaining"
   | "remaining_asc"
@@ -793,10 +892,14 @@ export type CornerSort =
 export async function getLiveCorners(
   line: number,
   sort: string = "remaining",
+  followed: number[] = [],
 ): Promise<LiveCorners> {
   // Errors propagate on purpose: a swallowed failure looks like an empty board
-  // and would replace the cached copy the page falls back to.
-  return getJSON<LiveCorners>(`/api/v1/corners/live?line=${line}&sort=${sort}`);
+  // and would replace the cached copy the page falls back to. Followed ids keep
+  // finished fixtures on the board; they are capped server-side.
+  const params = new URLSearchParams({ line: String(line), sort });
+  if (followed.length > 0) params.set("followed", followed.join(","));
+  return getJSON<LiveCorners>(`/api/v1/corners/live?${params.toString()}`);
 }
 
 export type SearchResult = {
@@ -915,6 +1018,16 @@ export async function getModelPicks(): Promise<ModelPicks | null> {
 }
 
 export type AdminHealth = {
+  corner_odds?: Array<{
+    provider_event_id: string;
+    event_id: number | null;
+    home: string;
+    away: string;
+    captured_at: string;
+    status: string;
+    unmapped: number;
+    offers: number;
+  }>;
   generated_at: string;
   database: { reachable: boolean; latency_ms: number };
   counts: {
@@ -957,10 +1070,256 @@ export type AdminHealth = {
 
 export async function getAdminHealth(): Promise<AdminHealth | null> {
   try {
-    return await getJSON<AdminHealth>("/api/v1/admin/health");
+    const res = await fetch(`${API_BASE_URL}/api/v1/admin/health`, {
+      cache: "no-store",
+      headers: userAuthHeader(),
+    });
+    if (!res.ok) return null;
+    return (await res.json()) as AdminHealth;
   } catch {
     return null;
   }
+}
+
+export type SourceCoverage = {
+  name: string;
+  role: "primary" | "secondary" | "historical" | "candidate" | string;
+  access: string;
+  permitted: boolean;
+  integrated: boolean;
+  fields: string;
+  competitions: string;
+  notes: string;
+  last_success: string | null;
+  fixtures_matched: number;
+  verified_full_time_corners: number;
+  verified_first_half_corners: number;
+  verified_second_half_corners: number;
+  conflicts: number;
+  rate_limit_failures: number;
+  recovered_picks: number;
+};
+
+export async function getAdminSources(): Promise<SourceCoverage[] | null> {
+  try {
+    const res = await fetch(`${API_BASE_URL}/api/v1/admin/sources`, {
+      cache: "no-store",
+      headers: userAuthHeader(),
+    });
+    if (!res.ok) return null;
+    const body = (await res.json()) as { sources?: SourceCoverage[] };
+    return body.sources ?? [];
+  } catch {
+    return null;
+  }
+}
+
+export type SimilarStateMatch = {
+  pick_id: number;
+  event_id: number;
+  competition: string;
+  home: string;
+  away: string;
+  captured_at: string;
+  minute: number | null;
+  score: string | null;
+  home_corners: number | null;
+  away_corners: number | null;
+  total_corners: number | null;
+  side: "over" | "under";
+  line: number;
+  projection: number | null;
+  model_probability: number | null;
+  halftime_score: string | null;
+  first_half_total_corners: number | null;
+  second_half_total_corners: number | null;
+  full_time_score: string | null;
+  full_time_total_corners: number | null;
+  result: string;
+  similarity: number;
+};
+
+export type SimilarStateMetrics = {
+  sample_size: number;
+  settled_sample_size: number;
+  outcome_sample_size: number;
+  hits: number;
+  misses: number;
+  pushes: number;
+  voids: number;
+  needs_data: number;
+  pending: number;
+  hit_rate: number | null;
+  average_final_corners: number | null;
+  median_final_corners: number | null;
+  average_second_half_corners: number | null;
+  median_second_half_corners: number | null;
+  average_remaining_corners: number | null;
+  median_remaining_corners: number | null;
+  p25_remaining_corners: number | null;
+  p75_remaining_corners: number | null;
+  over_rate_at_selected_line: number | null;
+  under_rate_at_selected_line: number | null;
+  push_rate_at_selected_line: number | null;
+  average_model_probability: number | null;
+  average_bookmaker_implied: number | null;
+  historical_minus_model: number | null;
+  historical_minus_implied: number | null;
+};
+
+export type SimilarStateResponse = {
+  query_state: {
+    event_id?: number;
+    competition_id?: number;
+    captured_at: string;
+    minute: number | null;
+    total_corners: number | null;
+    home_score: number | null;
+    away_score: number | null;
+    score_state: string;
+    line: number;
+    side: "over" | "under";
+    projection: number | null;
+    model_probability: number | null;
+    bookmaker_implied_probability: number | null;
+  };
+  profile: {
+    name: string;
+    version: string;
+    description: string;
+    features: Array<{
+      key: string;
+      method: string;
+      tolerance: number;
+      weight: number;
+      required: boolean;
+    }>;
+  };
+  sample_size: number;
+  settled_sample_size: number;
+  sample_quality: "insufficient" | "very_low" | "low" | "moderate" | "stronger";
+  metrics: SimilarStateMetrics;
+  diagnostics: {
+    candidates: number;
+    excluded_missing_required: number;
+    excluded_out_of_tolerance: number;
+    deduped_from: number;
+    dedupe: string;
+    cutoff: string;
+    leakage_guard: boolean;
+    same_model_version: boolean;
+  };
+  matches: SimilarStateMatch[];
+  pagination: { limit: number; offset: number; total: number };
+};
+
+export async function getSimilarStates(
+  params: Record<string, string | number | undefined>,
+): Promise<SimilarStateResponse> {
+  const search = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== undefined && value !== "") search.set(key, String(value));
+  }
+  const res = await fetch(`${API_BASE_URL}/api/v1/admin/similar-states?${search}`, {
+    cache: "no-store",
+    headers: userAuthHeader(),
+  });
+  if (!res.ok) {
+    const detail = await res.text().catch(() => "");
+    let message = `HTTP ${res.status}`;
+    try {
+      const parsed = JSON.parse(detail) as { error?: { message?: string } };
+      if (parsed.error?.message) message = parsed.error.message;
+    } catch {
+      if (detail) message = detail.slice(0, 160);
+    }
+    throw new Error(message);
+  }
+  return (await res.json()) as SimilarStateResponse;
+}
+
+export type ReconciliationRow = {
+  pick_id: number;
+  event_id: number;
+  home: string;
+  away: string;
+  competition: string;
+  kickoff: string;
+  status: string;
+  reason_code: string | null;
+  detail: string | null;
+  attempts: number;
+  last_attempt_at: string | null;
+  next_attempt_at: string | null;
+  data_source: string | null;
+};
+
+export async function getCornerReconciliation(params: {
+  reason_code?: string;
+  provider?: string;
+  competition?: string;
+  fixture?: number;
+  pick?: number;
+  limit?: number;
+}): Promise<{ counts: Record<string, number>; rows: ReconciliationRow[] }> {
+  const search = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== undefined && value !== "" && value !== 0) {
+      search.set(key, String(value));
+    }
+  }
+  const res = await fetch(
+    `${API_BASE_URL}/api/v1/admin/corner-reconciliation?${search}`,
+    { cache: "no-store", headers: userAuthHeader() },
+  );
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return (await res.json()) as {
+    counts: Record<string, number>;
+    rows: ReconciliationRow[];
+  };
+}
+
+export async function retryCornerReconciliation(eventId: number): Promise<{
+  reason_code: string;
+  detail: string;
+}> {
+  const res = await fetch(
+    `${API_BASE_URL}/api/v1/admin/corner-reconciliation/${eventId}/retry`,
+    { method: "POST", headers: userAuthHeader() },
+  );
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return (await res.json()) as { reason_code: string; detail: string };
+}
+
+export type CalibrationBucket = {
+  bucket: string;
+  predictions: number;
+  wins: number;
+  losses: number;
+  pushes: number;
+  hit_rate: number | null;
+  average_predicted: number | null;
+  calibration_difference: number | null;
+};
+
+export type CalibrationSegment = { key: string; buckets: CalibrationBucket[] };
+
+// Admin-only, signed-in read: a bucket is only shown when it has predictions.
+export async function getCalibration(groupBy = ""): Promise<{
+  buckets: CalibrationBucket[];
+  segments: CalibrationSegment[];
+}> {
+  const search = groupBy ? `?group_by=${encodeURIComponent(groupBy)}` : "";
+  const res = await fetch(`${API_BASE_URL}/api/v1/admin/calibration${search}`, {
+    cache: "no-store",
+    headers: userAuthHeader(),
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const body = (await res.json()) as {
+    buckets: CalibrationBucket[];
+    segments?: CalibrationSegment[];
+  };
+  return { buckets: body.buckets, segments: body.segments ?? [] };
 }
 
 export function formatAgeSeconds(seconds: number | null): string {
@@ -1054,6 +1413,19 @@ export function formatAge(iso: string | null): string {
   return `captured ${days}d ago`;
 }
 
+/** A full timestamp, for values that are not plain match dates. */
+export function formatMoment(iso: string | null): string {
+  if (!iso) return "unknown";
+  const parsed = new Date(iso);
+  if (Number.isNaN(parsed.valueOf())) return iso;
+  return parsed.toLocaleDateString("en-GB", {
+    day: "numeric",
+    month: "short",
+    year: "numeric",
+    timeZone: "UTC",
+  });
+}
+
 export function formatDate(iso: string | null): string {
   if (!iso) return "date unknown";
   const parsed = new Date(`${iso}T00:00:00Z`);
@@ -1138,6 +1510,14 @@ export function kickoff(event: {
   };
 }
 
+// One row of the match-statistics panel a person read when making the pick.
+// Either side may be missing; the pair is never summed or inferred.
+export type PaperPickStatPair = {
+  home: number | null;
+  away: number | null;
+};
+export type PaperPickStatsValues = Record<string, PaperPickStatPair>;
+
 export type PaperPick = {
   id: number;
   event_id: number;
@@ -1170,9 +1550,50 @@ export type PaperPick = {
   model_risk: boolean;
   early_pace: boolean;
   event_status_at_save: string;
-  status: "pending" | "won" | "lost" | "push" | "void";
+  status: "pending" | "needs_data" | "won" | "lost" | "push" | "void";
   final_total: number | null;
+  final_home_corners: number | null;
+  final_away_corners: number | null;
+  model_over: number | null;
+  model_under: number | null;
+  // The match-statistics panel read when the pick was made. Optional, and
+  // stored beside the frozen board context, never merged into it.
+  outcome: {
+    verification_status: string;
+    reason_code: string | null;
+    halftime_home_score: number | null;
+    halftime_away_score: number | null;
+    full_time_home_score: number | null;
+    full_time_away_score: number | null;
+    first_half_home_corners: number | null;
+    first_half_away_corners: number | null;
+    second_half_home_corners: number | null;
+    second_half_away_corners: number | null;
+    full_time_home_corners: number | null;
+    full_time_away_corners: number | null;
+    first_half_corner_source: string | null;
+    second_half_corner_source: string | null;
+  } | null;
+  match_period: string | null;
+  first_half_corners_so_far: number | null;
+  second_half_corners_so_far: number | null;
+  selected_model_probability: number | null;
+  bookmaker_implied_probability: number | null;
+  // Frozen at the moment of the pick: the 1X2 prices and the two strength
+  // reads the board was showing. Later prices or form runs cannot rewrite them.
+  home_odds_at_pick: number | null;
+  draw_odds_at_pick: number | null;
+  away_odds_at_pick: number | null;
+  market_favourite: "home" | "away" | null;
+  form_stronger: "home" | "away" | null;
+  stats: PaperPickStatsValues | null;
+  stats_captured_at: string | null;
+  stats_source: string | null;
+  stats_minute: number | null;
   settlement_rule: string | null;
+  settlement_reason_code: string | null;
+  settlement_detail: string | null;
+  training_eligible?: boolean;
   created_at: string;
   settled_at: string | null;
   data_cutoff_at: string;
@@ -1199,9 +1620,103 @@ export type PaperPick = {
 
 export type PaperPicks = {
   count: number;
-  summary: Record<"pending" | "won" | "lost" | "push" | "void", number>;
+  summary: Record<
+    "pending" | "needs_data" | "won" | "lost" | "push" | "void",
+    number
+  >;
   picks: PaperPick[];
 };
+
+export type PaperSlipStatus =
+  | "pending"
+  | "needs_data"
+  | "won"
+  | "lost"
+  | "push"
+  | "void";
+
+export type PaperSlipLeg = {
+  id: number;
+  leg_number: number;
+  event_id: number | null;
+  competition: string;
+  home: string;
+  away: string;
+  home_crest_url: string | null;
+  away_crest_url: string | null;
+  event_status: string | null;
+  home_score: number | null;
+  away_score: number | null;
+  side: "over" | "under";
+  line: number;
+  odds: number;
+  provider: string;
+  provider_slug: string;
+  price_captured_at: string | null;
+  minute: number | null;
+  total_corners: number | null;
+  model_probability: number | null;
+  form_sample: number;
+  prior_source: string;
+  status: PaperSlipStatus;
+  final_total: number | null;
+  settlement_reason_code: string | null;
+  settlement_detail: string | null;
+};
+
+export type PaperSlip = {
+  id: number;
+  created_at: string;
+  data_cutoff_at: string;
+  leg_count: number;
+  combined_odds: number;
+  status: PaperSlipStatus;
+  settled_at: string | null;
+  settlement_reason_code: string | null;
+  settlement_detail: string | null;
+  source: string;
+  legs: PaperSlipLeg[];
+};
+
+export type PaperSlips = {
+  count: number;
+  summary: Record<PaperSlipStatus, number>;
+  slips: PaperSlip[];
+};
+
+// A slip only names the fixture and the line. The API freezes the price, model
+// probability and observed corners itself, so the browser cannot invent them.
+export async function createPaperSlip(
+  legs: Array<{ event_id: number; side: "over" | "under"; line: number }>,
+): Promise<PaperSlip> {
+  const res = await fetch(`${API_BASE_URL}/api/v1/paper-slips`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ legs }),
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+  });
+  if (!res.ok) {
+    const detail = await res.text().catch(() => "");
+    throw new Error(detail.slice(0, 160) || `HTTP ${res.status}`);
+  }
+  return (await res.json()) as PaperSlip;
+}
+
+export async function getPaperSlips(limit = 200): Promise<PaperSlips> {
+  return getJSON<PaperSlips>(`/api/v1/paper-slips?limit=${limit}`);
+}
+
+// Only an unsettled slip can be removed; a settled one keeps its audit trail.
+export async function deletePaperSlip(id: number): Promise<void> {
+  const res = await fetch(`${API_BASE_URL}/api/v1/paper-slips/${id}`, {
+    method: "DELETE",
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+  });
+  if (!res.ok) {
+    const detail = await res.text().catch(() => "");
+    throw new Error(detail.slice(0, 160) || `HTTP ${res.status}`);
+  }
+}
 
 // A paper pick is a corner selection recorded by hand with no stake. The API
 // captures the board context itself, so the stored pick cannot drift from what
@@ -1260,6 +1775,107 @@ export async function updatePaperPick(
 
 export async function getPaperPicks(limit = 200): Promise<PaperPicks> {
   return getJSON<PaperPicks>(`/api/v1/paper-picks?limit=${limit}`);
+}
+
+// Attach the match-statistics panel read when the pick was made. Append-only:
+// nothing already recorded on the pick changes.
+export async function savePaperPickStats(
+  id: number,
+  input: {
+    minute?: number | null;
+    source: string;
+    sourceUrl?: string;
+    note?: string;
+    stats: PaperPickStatsValues;
+  },
+): Promise<void> {
+  const res = await fetch(`${API_BASE_URL}/api/v1/paper-picks/${id}/stats`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      minute: input.minute ?? null,
+      source: input.source,
+      source_url: input.sourceUrl ?? "",
+      note: input.note ?? "",
+      stats: input.stats,
+    }),
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+  });
+  if (!res.ok) {
+    const detail = await res.text().catch(() => "");
+    let message = `HTTP ${res.status}`;
+    try {
+      const parsed = JSON.parse(detail) as { error?: { message?: string } };
+      if (parsed.error?.message) message = parsed.error.message;
+    } catch {
+      if (detail) message = detail.slice(0, 160);
+    }
+    throw new Error(message);
+  }
+}
+
+// Record one manual final for a pending pick, verified against a named source.
+export async function setManualFinal(
+  id: number,
+  homeCorners: number,
+  awayCorners: number,
+  source: string,
+  enteredBy = "",
+): Promise<void> {
+  const res = await fetch(`${API_BASE_URL}/api/v1/paper-picks/${id}/final`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      home_corners: homeCorners,
+      away_corners: awayCorners,
+      source,
+      entered_by: enteredBy,
+    }),
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+  });
+  if (!res.ok) {
+    const detail = await res.text().catch(() => "");
+    let message = `HTTP ${res.status}`;
+    try {
+      const parsed = JSON.parse(detail) as { error?: { message?: string } };
+      if (parsed.error?.message) message = parsed.error.message;
+    } catch {
+      if (detail) message = detail.slice(0, 160);
+    }
+    throw new Error(message);
+  }
+}
+
+// Record one manual final for a pending/needs-data paper slip leg.
+export async function setManualSlipLegFinal(
+  id: number,
+  homeCorners: number,
+  awayCorners: number,
+  source: string,
+  enteredBy = "",
+): Promise<void> {
+  const res = await fetch(`${API_BASE_URL}/api/v1/paper-slips/legs/${id}/final`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      home_corners: homeCorners,
+      away_corners: awayCorners,
+      source,
+      entered_by: enteredBy,
+    }),
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+  });
+  if (!res.ok) {
+    const detail = await res.text().catch(() => "");
+    let message = `HTTP ${res.status}`;
+    try {
+      const parsed = JSON.parse(detail) as { error?: { message?: string } };
+      if (parsed.error?.message) message = parsed.error.message;
+    } catch {
+      if (detail) message = detail.slice(0, 160);
+    }
+    throw new Error(message);
+  }
 }
 
 export async function deletePaperPick(id: number): Promise<boolean> {

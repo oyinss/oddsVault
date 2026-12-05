@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
-import { Suspense } from "react";
+import { Suspense, useState } from "react";
 import {
   faArrowLeft,
   faCircleInfo,
@@ -12,6 +12,7 @@ import {
 import { FontAwesomeIcon } from "@fortawesome/react-fontawesome";
 
 import { PaperPickForm } from "@/features/corners/paper-pick-form";
+import { MatchSnapshot } from "@/features/corners/match-snapshot";
 import { LoadingNote } from "@/components/loading-note";
 import { SiteHeader } from "@/components/site-header";
 import { TeamCrest } from "@/components/team-crest";
@@ -19,6 +20,7 @@ import {
   absoluteAsset,
   formatAge,
   getCornerContext,
+  getLiveCornerMatch,
   type CornerBetHistory,
   type CornerBetLeg,
   type CornerBetRecord,
@@ -26,6 +28,7 @@ import {
   type CornerContext,
   type CornerMetrics,
   type CornerTeamForm,
+  type LiveCornerMatch,
 } from "@/lib/api";
 import { useApiData } from "@/lib/use-api";
 
@@ -55,7 +58,19 @@ function DetailView() {
   const { data, loading } = useApiData<CornerContext | null>(
     `corner-context:${id}:${line}`,
     () => getCornerContext(id, line),
+    { refreshMs: 60000 },
   );
+  // The board's own card payload. It polls at the board's cadence so this page
+  // shows the same numbers a place on the board would.
+  const live = useApiData<LiveCornerMatch | null>(
+    `corner-live:${id}:${line}`,
+    () => getLiveCornerMatch(id, line),
+    { refreshMs: 30000 },
+  );
+  const [preset, setPreset] = useState<{
+    side: "over" | "under";
+    line: number;
+  } | null>(null);
 
   if (loading && !data) {
     return (
@@ -100,30 +115,8 @@ function DetailView() {
         </Link>
 
         <p className="mt-4 font-mono text-[11px] tracking-widest text-turf-300 uppercase">
-          {event.competition_name}
+          {live.data?.competition ?? event.competition_name}
         </p>
-        <h1 className="mt-1 flex flex-wrap items-center gap-3 text-2xl font-bold tracking-tight">
-          <span className="flex items-center gap-2">
-            <TeamCrest
-              src={absoluteAsset(event.home.crest_url)}
-              name={event.home.name}
-              size={24}
-            />
-            {event.home.name}
-          </span>
-          <span className="font-mono text-lg text-mist-300">
-            {event.live?.home_score ?? event.result?.home_score ?? "-"} -{" "}
-            {event.live?.away_score ?? event.result?.away_score ?? "-"}
-          </span>
-          <span className="flex items-center gap-2">
-            <TeamCrest
-              src={absoluteAsset(event.away.crest_url)}
-              name={event.away.name}
-              size={24}
-            />
-            {event.away.name}
-          </span>
-        </h1>
         <p className="mt-2 flex flex-wrap items-center gap-3 font-mono text-[11px] text-mist-500">
           <span className="flex items-center gap-1.5">
             <FontAwesomeIcon icon={faClock} className="size-2.5" />
@@ -136,26 +129,43 @@ function DetailView() {
           </span>
         </p>
 
+        {live.data ? (
+          <section className="mt-5 overflow-hidden rounded-2xl border border-line bg-ink-900/30">
+            <MatchSnapshot
+              match={live.data}
+              line={line}
+              onSelectLine={(side, presetLine) => {
+                setPreset({ side, line: presetLine });
+                document
+                  .getElementById("record-pick")
+                  ?.scrollIntoView({ behavior: "smooth", block: "start" });
+              }}
+            />
+          </section>
+        ) : null}
+
         <div className="mt-6">
           <DecisionPanel metrics={data.metrics} line={data.line} />
         </div>
 
-        <section className="mt-4 grid gap-3 sm:grid-cols-4">
-          <Metric label="Total corners" value={total !== null ? String(total) : "-"} />
-          <Metric label="Minute" value={minute !== null ? `${minute}'` : "-"} />
-          <Metric
-            label="Pace"
-            value={
-              data.metrics?.corners_per_minute != null
-                ? `${data.metrics.corners_per_minute.toFixed(2)}/min`
-                : "-"
-            }
-          />
-          <Metric
-            label="Corners updated"
-            value={latest ? formatAge(latest.captured_at) : "no snapshot"}
-          />
-        </section>
+        {!live.data ? (
+          <section className="mt-4 grid gap-3 sm:grid-cols-4">
+            <Metric label="Total corners" value={total !== null ? String(total) : "-"} />
+            <Metric label="Minute" value={minute !== null ? `${minute}'` : "-"} />
+            <Metric
+              label="Pace"
+              value={
+                data.metrics?.corners_per_minute != null
+                  ? `${data.metrics.corners_per_minute.toFixed(2)}/min`
+                  : "-"
+              }
+            />
+            <Metric
+              label="Corners updated"
+              value={latest ? formatAge(latest.captured_at) : "no snapshot"}
+            />
+          </section>
+        ) : null}
 
         <section className="mt-8 rounded-2xl border border-line bg-ink-900/50 p-5">
           <h2 className="text-sm font-semibold text-mist-100">Corner timeline</h2>
@@ -254,7 +264,10 @@ function DetailView() {
           <FormCard form={data.away_form} />
         </section>
 
-        <section className="mt-6 rounded-2xl border border-line bg-ink-900/50 p-5">
+        <section
+          id="record-pick"
+          className="mt-6 rounded-2xl border border-line bg-ink-900/50 p-5"
+        >
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <h2 className="text-sm font-semibold text-mist-100">
@@ -265,12 +278,25 @@ function DetailView() {
                 saved with it and it settles on the final corner count.
               </p>
             </div>
-            <Link href="/paper-picks" className="text-[10px] text-turf-300 hover:text-turf-200">
-              all paper picks
+            <Link href="/my-bets/?view=paper" className="text-[10px] text-turf-300 hover:text-turf-200">
+              paper picks
             </Link>
           </div>
           <div className="mt-3">
-            <PaperPickForm eventId={event.id} defaultLine={data.line} />
+            <PaperPickForm
+              key={preset ? `${preset.side}-${preset.line}` : "default"}
+              eventId={event.id}
+              defaultLine={data.line}
+              cornerOdds={live.data?.corner_odds}
+              initialSide={preset?.side}
+              initialLine={preset?.line}
+              recOverLine={live.data?.rec_over_line}
+              recUnderLine={live.data?.rec_under_line}
+              projectedTotal={live.data?.projected_total}
+              modelOver={live.data?.model_over}
+              minute={live.data?.minute}
+              totalCorners={live.data?.total_corners}
+            />
           </div>
         </section>
 

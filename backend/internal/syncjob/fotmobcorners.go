@@ -8,6 +8,7 @@ import (
 
 	"github.com/oyins/oddsvault/backend/internal/providers"
 	"github.com/oyins/oddsvault/backend/internal/providers/fotmob"
+	"github.com/oyins/oddsvault/backend/internal/store"
 )
 
 // RunFotmobLive discovers live fixtures FotMob carries that ESPN did not list,
@@ -110,6 +111,10 @@ func (f *Football) RunFotmobLive(ctx context.Context) error {
 			errs = append(errs, fmt.Errorf("fotmob corners %d: %w", match.ID, err))
 			continue
 		}
+		// The attacking line is collected even when no corner pair is published;
+		// the two use the same payload but answer different questions.
+		f.captureObservation(ctx, adapter, match.ID, event.EventID,
+			event.HomeTeamID, event.AwayTeamID)
 		// A missing pair never overwrites a count another provider published.
 		if corners.Home == nil || corners.Away == nil {
 			continue
@@ -141,6 +146,10 @@ func (f *Football) RunFotmobLive(ctx context.Context) error {
 			errs = append(errs, fmt.Errorf("fotmob corners %d: %w", id, err))
 			continue
 		}
+		// Collect the attacking line before the corner guard: a live match can
+		// publish shots and possession without a usable corner pair yet.
+		f.captureObservation(ctx, adapter, id, candidate.EventID,
+			candidate.HomeTeamID, candidate.AwayTeamID)
 		// An absent pair never clears a count another provider published.
 		if corners.Home == nil || corners.Away == nil {
 			continue
@@ -163,4 +172,53 @@ func (f *Football) RunFotmobLive(ctx context.Context) error {
 		"linked_saved", staleSaved,
 		"unmatched", unmatched)
 	return errors.Join(errs...)
+}
+
+// captureObservation stores the attacking line the same matchDetails payload
+// carries. It is one cache read after the corner fetch, not a second request,
+// and the write is append-only and per minute so a repeated poll is a no-op.
+func (f *Football) captureObservation(ctx context.Context, adapter *fotmob.Client,
+	matchID, eventID, homeTeamID, awayTeamID int64) {
+	obs, err := adapter.FetchObservation(ctx, matchID)
+	if err != nil {
+		f.log.Debug("match observation unavailable",
+			"slog", "fotmob", "match", matchID, "error", err.Error())
+		return
+	}
+	if obs.Status == "scheduled" || !obs.HasData() {
+		return
+	}
+	if err := f.importer.RecordMatchObservation(ctx, store.MatchObservation{
+		EventID:     eventID,
+		Provider:    "fotmob",
+		HomeTeamID:  homeTeamID,
+		AwayTeamID:  awayTeamID,
+		Home:        observationLine(obs.Home),
+		Away:        observationLine(obs.Away),
+		Status:      obs.Status,
+		Period:      obs.Period,
+		Minute:      obs.Minute,
+		CapturedAt:  f.now().UTC(),
+		SourceURL:   fmt.Sprintf("https://www.fotmob.com/match/%d", matchID),
+		PayloadHash: obs.PayloadHash,
+	}); err != nil {
+		f.log.Warn("match observation not stored", "event", eventID, "error", err.Error())
+	}
+}
+
+func observationLine(line fotmob.ObservationLine) store.ObservationLine {
+	return store.ObservationLine{
+		Possession:       line.Possession,
+		Shots:            line.Shots,
+		ShotsOnTarget:    line.ShotsOnTarget,
+		BigChances:       line.BigChances,
+		Attacks:          line.Attacks,
+		DangerousAttacks: line.DangerousAttacks,
+		XG:               line.XG,
+		Passes:           line.Passes,
+		Corners:          line.Corners,
+		YellowCards:      line.YellowCards,
+		RedCards:         line.RedCards,
+		Missing:          line.Missing,
+	}
 }

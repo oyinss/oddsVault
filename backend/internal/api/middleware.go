@@ -11,6 +11,9 @@ import (
 	"runtime/debug"
 	"strings"
 	"time"
+
+	"github.com/oyins/oddsvault/backend/internal/auth"
+	"github.com/oyins/oddsvault/backend/internal/store"
 )
 
 type ctxKey int
@@ -84,37 +87,72 @@ func (s *Server) accessLog(next http.Handler) http.Handler {
 	})
 }
 
-// journalAuth guards the personal journal when a token is configured.
+// journalAuth guards the personal journal. A signed-in user session is the
+// normal way in; the configured journal token stays valid for scripts and
+// imports, so a tool that has no user account can still run.
 //
-// The tunnel URL is public, so the Pages proxy cannot be the only gate: it
-// adds the bearer token to its journal request, and a direct call without it
-// is refused here.
+// The tunnel URL is public, so the Pages proxy cannot be the only gate: the
+// browser sends the user's bearer token, and a direct call without one is
+// refused here.
 //
-// `next dev` has no proxy, so an explicitly configured browser origin
-// (CORS_ALLOWED_ORIGINS, normally http://localhost:3000) may read the journal
-// directly. Production configures no origins, so this never applies remotely.
+// CORS origins only control browser cross-origin reads; they never grant
+// journal access. Every request must carry a valid bearer token.
 func (s *Server) journalAuth(next http.HandlerFunc) http.HandlerFunc {
-	if s.journalToken == "" {
-		return next
-	}
 	return func(w http.ResponseWriter, r *http.Request) {
-		if origin := r.Header.Get("Origin"); origin != "" {
-			if _, allowed := s.corsOrigins[origin]; allowed {
-				next(w, r)
-				return
+		const prefix = "Bearer "
+		header := r.Header.Get("Authorization")
+		if strings.HasPrefix(header, prefix) {
+			token := strings.TrimSpace(strings.TrimPrefix(header, prefix))
+			if token != "" {
+				if s.journalToken != "" && subtle.ConstantTimeCompare(
+					[]byte(token),
+					[]byte(s.journalToken),
+				) == 1 {
+					next(w, r)
+					return
+				}
+				if s.pool != nil {
+					if _, err := store.NewImporter(s.pool, s.log).UserBySession(r.Context(), auth.TokenHash(token)); err == nil {
+						next(w, r)
+						return
+					}
+				}
 			}
 		}
 
-		const prefix = "Bearer "
-		header := r.Header.Get("Authorization")
-		if !strings.HasPrefix(header, prefix) ||
-			subtle.ConstantTimeCompare(
-				[]byte(strings.TrimPrefix(header, prefix)),
-				[]byte(s.journalToken),
-			) != 1 {
+		w.Header().Set("WWW-Authenticate", `Bearer realm="journal"`)
+		writeError(w, r, http.StatusUnauthorized, "unauthorized",
+			"sign in to read the journal")
+	}
+}
+
+// superadminAuth allows only a signed-in superadmin. Unlike journalAuth it
+// never accepts the shared journal token, so the upload surface cannot be
+// reached by scripts or other accounts.
+func (s *Server) superadminAuth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		// An unauthenticated request is 401 even when the database is not
+		// configured; only a presented credential needs the pool to verify.
+		if !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") {
 			w.Header().Set("WWW-Authenticate", `Bearer realm="journal"`)
 			writeError(w, r, http.StatusUnauthorized, "unauthorized",
-				"a journal token is required")
+				"sign in to continue")
+			return
+		}
+		if s.pool == nil {
+			writeError(w, r, http.StatusServiceUnavailable, "not_ready", "database is not configured")
+			return
+		}
+		user, _, ok := s.bearerUser(r)
+		if !ok {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="journal"`)
+			writeError(w, r, http.StatusUnauthorized, "unauthorized",
+				"sign in to continue")
+			return
+		}
+		if user.Role != "superadmin" {
+			writeError(w, r, http.StatusForbidden, "forbidden",
+				"superadmin access required")
 			return
 		}
 		next(w, r)
@@ -139,7 +177,9 @@ func (s *Server) cors(next http.Handler) http.Handler {
 			w.Header().Set("Access-Control-Allow-Origin", origin)
 			w.Header().Add("Vary", "Origin")
 			w.Header().Set("Access-Control-Allow-Methods", "GET, HEAD, POST, PATCH, DELETE, OPTIONS")
-			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-Request-ID")
+			// Authorization is needed by the user-token API calls, which the
+			// browser preflights because the header is not a CORS-safelisted one.
+			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Request-ID")
 			w.Header().Set("Access-Control-Max-Age", "600")
 		}
 

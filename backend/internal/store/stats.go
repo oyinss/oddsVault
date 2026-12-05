@@ -88,6 +88,40 @@ func (im *Importer) SaveCorners(ctx context.Context, eventID int64, provider str
 	return nil
 }
 
+// SaveFinalCorners records a verified full-time corner pair. Unlike SaveCorners
+// it ignores provider precedence: the match is over, so the explicit final
+// response replaces a last live count even when that came from the bookmaker.
+func (im *Importer) SaveFinalCorners(ctx context.Context, eventID int64, provider string, homeTeamID, awayTeamID int64, home, away *int) error {
+	if home == nil || away == nil {
+		return fmt.Errorf("save final corners: both counts are required")
+	}
+	for _, row := range []struct {
+		teamID int64
+		value  *int
+	}{{homeTeamID, home}, {awayTeamID, away}} {
+		if _, err := im.pool.Exec(ctx, `
+			INSERT INTO team_match_stats (event_id, team_id, corners, provider)
+			VALUES ($1, $2, $3, $4)
+			ON CONFLICT (event_id, team_id) DO UPDATE SET
+				corners = EXCLUDED.corners,
+				provider = EXCLUDED.provider,
+				captured_at = now()`,
+			eventID, row.teamID, row.value, provider); err != nil {
+			return fmt.Errorf("save final corners: %w", err)
+		}
+	}
+	return nil
+}
+
+// EventStatus returns the stored lifecycle status for one event.
+func (im *Importer) EventStatus(ctx context.Context, eventID int64) (string, error) {
+	var status string
+	if err := im.pool.QueryRow(ctx, `SELECT status FROM events WHERE id = $1`, eventID).Scan(&status); err != nil {
+		return "", fmt.Errorf("event status: %w", err)
+	}
+	return status, nil
+}
+
 // VerifyCornerLegs recomputes corner-total journal legs from provider stats.
 // It returns how many were verified and how many disagree with the bookmaker.
 func (im *Importer) VerifyCornerLegs(ctx context.Context) (verified, mismatches int, err error) {
@@ -297,8 +331,16 @@ func (im *Importer) FindEventByPartialTeams(ctx context.Context, sportSlug, home
 		      (at.name_key = $3 AND (ht.name_key = $2 OR left(ht.name_key, 5) = left($2, 5)
 		          OR (position(' ' in $2) > 0 AND ht.name_key LIKE '% ' || $2)
 		          OR (position(' ' in ht.name_key) > 0 AND $2 LIKE '% ' || ht.name_key)))
+		      -- A stored club can keep a prefix the provider drops, as with
+		      -- "VV Katwijk" and "Katwijk". The rest of the name still has to
+		      -- match exactly on the other side.
+		      OR (ht.name_key LIKE '% ' || $2 AND at.name_key = $3)
+		      OR (ht.name_key = $2 AND at.name_key LIKE '% ' || $3)
 		  )
-		ORDER BY abs(e.start_date - $4::date),
+		ORDER BY EXISTS (
+		             SELECT 1 FROM paper_picks pp WHERE pp.event_id = e.id
+		         ) DESC,
+		         abs(e.start_date - $4::date),
 		         abs(extract(epoch FROM (COALESCE(e.start_time, e.start_date::timestamptz) - $4::timestamptz))),
 		         e.id
 		LIMIT 1`, sportSlug, homeKey, awayKey, start).Scan(&out.EventID, &out.HomeTeamID, &out.AwayTeamID, &out.CompetitionSlug)

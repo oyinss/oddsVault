@@ -105,6 +105,10 @@ func (f *Football) RunOnexbetLive(ctx context.Context) error {
 			errs = append(errs, err)
 			continue
 		}
+		if err := f.importer.RefreshLiveOdds(ctx, stored.EventID,
+			event.HomeOdds, event.DrawOdds, event.AwayOdds); err != nil {
+			errs = append(errs, err)
+		}
 		refreshed++
 
 		// 1xBet has artwork for nearly every club it prices, including the

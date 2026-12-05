@@ -86,7 +86,10 @@ build_backend() {
 build_web() {
     if [ "${WEB_REBUILD:-0}" = "1" ] || [ ! -f "$WEB_OUT/index.html" ]; then
         log "building web export"
-        (cd "$WEB_DIR" && NEXT_PUBLIC_API_BASE_URL="http://localhost:${API_PORT}" npm run build >"$LOG/web-build.log" 2>&1)
+        # local-web.mjs proxies /svc to the Go API, so the local export uses the
+        # same prefix as production. A localhost-bound build must never exist in
+        # out/: a publish can overlap this rebuild and would then deploy it.
+        (cd "$WEB_DIR" && NEXT_PUBLIC_API_BASE_URL=/svc npm run build >"$LOG/web-build.log" 2>&1)
     fi
 }
 

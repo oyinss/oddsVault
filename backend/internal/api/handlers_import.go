@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -110,9 +111,14 @@ func (s *Server) handleJournalImportJSON(w http.ResponseWriter, r *http.Request)
 // handleJournalImportScreenshots runs the vendored OCR parser over uploaded
 // images, then imports the resulting export.
 func (s *Server) handleJournalImportScreenshots(w http.ResponseWriter, r *http.Request) {
-	if err := r.ParseMultipartForm(32 << 20); err != nil {
+	const maxUploadBytes = 32 << 20
+	r.Body = http.MaxBytesReader(w, r.Body, maxUploadBytes)
+	if err := r.ParseMultipartForm(8 << 20); err != nil {
 		writeError(w, r, http.StatusBadRequest, "invalid_form", "expected multipart form data")
 		return
+	}
+	if r.MultipartForm != nil {
+		defer r.MultipartForm.RemoveAll()
 	}
 	files := r.MultipartForm.File["files"]
 	if len(files) == 0 {
@@ -135,13 +141,30 @@ func (s *Server) handleJournalImportScreenshots(w http.ResponseWriter, r *http.R
 
 	for index, header := range files {
 		ext := strings.ToLower(filepath.Ext(header.Filename))
-		if ext != ".jpg" && ext != ".jpeg" && ext != ".png" {
+		expectedType := map[string]string{
+			".jpg":  "image/jpeg",
+			".jpeg": "image/jpeg",
+			".png":  "image/png",
+		}[ext]
+		if expectedType == "" {
 			writeError(w, r, http.StatusBadRequest, "unsupported_file", "use JPG or PNG screenshots")
 			return
 		}
 		src, err := header.Open()
 		if err != nil {
 			writeError(w, r, http.StatusBadRequest, "upload_failed", err.Error())
+			return
+		}
+		prefix := make([]byte, 512)
+		n, readErr := io.ReadFull(src, prefix)
+		if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
+			src.Close()
+			writeError(w, r, http.StatusBadRequest, "upload_failed", "could not read screenshot")
+			return
+		}
+		if detected := http.DetectContentType(prefix[:n]); detected != expectedType {
+			src.Close()
+			writeError(w, r, http.StatusBadRequest, "invalid_image", "file contents do not match a JPG or PNG image")
 			return
 		}
 		dstPath := filepath.Join(dir, fmt.Sprintf("%03d%s", index, ext))
@@ -151,7 +174,10 @@ func (s *Server) handleJournalImportScreenshots(w http.ResponseWriter, r *http.R
 			writeError(w, r, http.StatusInternalServerError, "temp_failed", err.Error())
 			return
 		}
-		_, copyErr := io.Copy(dst, src)
+		_, copyErr := dst.Write(prefix[:n])
+		if copyErr == nil {
+			_, copyErr = io.Copy(dst, src)
+		}
 		dst.Close()
 		src.Close()
 		if copyErr != nil {

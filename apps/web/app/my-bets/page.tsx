@@ -1,7 +1,14 @@
 "use client";
 
+import {
+  faClipboardList,
+  faLayerGroup,
+  faReceipt,
+} from "@fortawesome/free-solid-svg-icons";
+import { FontAwesomeIcon } from "@fortawesome/react-fontawesome";
 import Link from "next/link";
-import { useEffect, useMemo, useState } from "react";
+import { useRouter, useSearchParams } from "next/navigation";
+import { Suspense, useEffect, useMemo, useState } from "react";
 
 import { LoadingNote } from "@/components/loading-note";
 import { SiteHeader } from "@/components/site-header";
@@ -9,6 +16,7 @@ import { formatMoney, getMyBets } from "@/lib/api";
 import { useApiData } from "@/lib/use-api";
 
 import { BetCard } from "@/features/my-bets/bet-card";
+import { BettingPattern } from "@/features/my-bets/betting-pattern";
 import {
   PerformanceChart,
   Sparkline,
@@ -35,6 +43,7 @@ import { FilterBar } from "@/features/my-bets/filter-bar";
 import { Icon, type IconName } from "@/features/my-bets/icons";
 import { MarketTable } from "@/features/my-bets/market-table";
 import { PaperPicksPanel } from "@/features/my-bets/paper-picks-panel";
+import { PaperSlipsPanel } from "@/features/my-bets/paper-slips-panel";
 
 const PAGE_SIZE = 8;
 
@@ -45,12 +54,24 @@ const STATUS_TABS: { key: StatusKey; label: string; dot: string }[] = [
   { key: "pending", label: "Pending", dot: "bg-flag-400" },
 ];
 
-export default function MyBetsPage() {
+function MyBetsContent() {
   const state = useApiData("my-bets", getMyBets);
   const [filters, setFilters] = useState<Filters>(DEFAULT_FILTERS);
   const [visible, setVisible] = useState(PAGE_SIZE);
   const [chartMode, setChartMode] = useState<"pl" | "rate">("pl");
-  const [view, setView] = useState<"bets" | "paper">("bets");
+  const router = useRouter();
+  const searchParams = useSearchParams();
+  const requested = searchParams.get("view");
+  const view: "bets" | "paper" | "slips" =
+    requested === "bets" || requested === "paper" ? requested : "slips";
+
+  const selectView = (next: "bets" | "paper" | "slips") => {
+    const params = new URLSearchParams(searchParams.toString());
+    if (next === "slips") params.delete("view");
+    else params.set("view", next);
+    const qs = params.toString();
+    router.push(qs ? `/my-bets?${qs}` : "/my-bets", { scroll: false });
+  };
 
   const today = todayLagos();
   const data = state.data;
@@ -92,7 +113,7 @@ export default function MyBetsPage() {
     setFilters((current) => ({ ...current, ...next }));
   const dirty = filterKey !== JSON.stringify(DEFAULT_FILTERS);
 
-  if (state.loading && !data) {
+  if (state.loading && !data && view !== "slips") {
     return (
       <>
         <SiteHeader />
@@ -103,7 +124,35 @@ export default function MyBetsPage() {
     );
   }
 
-  if (!data || !data.ok) {
+  if (data && !data.ok && data.needsSignIn && view !== "slips") {
+    return (
+      <>
+        <SiteHeader />
+        <main className="mx-auto max-w-6xl px-4 py-12 sm:px-6">
+          <div className="panel mx-auto max-w-md p-6 text-center">
+            <p className="font-mono text-[10px] tracking-widest text-turf-300 uppercase">
+              Journal
+            </p>
+            <h1 className="mt-1 text-xl font-bold tracking-tight">
+              Sign in to read it
+            </h1>
+            <p className="mt-2 text-sm text-mist-400">
+              The bet journal is private. The same account that opens your
+              profile opens this page.
+            </p>
+            <Link
+              href="/login?next=/my-bets"
+              className="mt-4 inline-flex items-center gap-2 rounded-lg border border-turf-400/40 bg-turf-500/10 px-3 py-2 font-mono text-[11px] tracking-widest text-turf-200 uppercase hover:bg-turf-500/20"
+            >
+              sign in
+            </Link>
+          </div>
+        </main>
+      </>
+    );
+  }
+
+  if ((!data || !data.ok) && view !== "slips") {
     return (
       <>
         <SiteHeader />
@@ -164,20 +213,22 @@ export default function MyBetsPage() {
 
         <div className="mt-5 flex flex-wrap items-center gap-2">
           {([
-            { key: "bets", label: "Slip bets" },
-            { key: "paper", label: "Paper picks" },
+            { key: "slips", label: "Paper slips", icon: faLayerGroup },
+            { key: "bets", label: "Slip bets", icon: faReceipt },
+            { key: "paper", label: "Paper picks", icon: faClipboardList },
           ] as const).map((tab) => (
             <button
               key={tab.key}
               type="button"
               aria-pressed={view === tab.key}
-              onClick={() => setView(tab.key)}
-              className={`rounded-full border px-3 py-1 text-[12px] transition ${
+              onClick={() => selectView(tab.key)}
+              className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-[12px] transition ${
                 view === tab.key
                   ? "border-turf-400/30 bg-turf-500/10 text-turf-300"
                   : "border-line-strong text-mist-400 hover:text-mist-200"
               }`}
             >
+              <FontAwesomeIcon icon={tab.icon} className="size-3" />
               {tab.label}
             </button>
           ))}
@@ -185,6 +236,8 @@ export default function MyBetsPage() {
 
         {view === "paper" ? (
           <PaperPicksPanel />
+        ) : view === "slips" ? (
+          <PaperSlipsPanel />
         ) : allBets.length === 0 ? (
           <p className="mt-6 rounded-xl border border-line bg-ink-900/50 p-6 text-sm text-mist-400">
             No bets stored yet. Import a history export with{" "}
@@ -193,6 +246,7 @@ export default function MyBetsPage() {
         ) : (
           <>
             <StatCards summary={summary} />
+            <BettingPattern bets={allBets} />
 
             <FilterBar
               filters={filters}
@@ -566,5 +620,13 @@ function Mini({
       </dd>
       {hint && <p className="font-mono text-[9px] text-mist-500">{hint}</p>}
     </div>
+  );
+}
+
+export default function MyBetsPage() {
+  return (
+    <Suspense fallback={<main className="mx-auto max-w-6xl px-4 py-6 sm:px-6"><LoadingNote label="Loading…" /></main>}>
+      <MyBetsContent />
+    </Suspense>
   );
 }

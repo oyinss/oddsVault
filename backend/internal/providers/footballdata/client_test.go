@@ -49,3 +49,20 @@ func TestParseSeasonRejectsMissingColumns(t *testing.T) {
 		t.Fatal("expected an error for missing required columns")
 	}
 }
+
+func TestParseSeasonCorners(t *testing.T) {
+	body := []byte(`Div,Date,Time,HomeTeam,AwayTeam,FTHG,FTAG,HTHG,HTAG,HC,AC
+E0,15/11/2026,15:00,Tondela,Farense,2,0,1,0,1,7
+E0,16/11/2026,15:00,Home,Away,1,1,0,0,,
+`)
+	fixtures, err := ParseSeason(body, "premier-league", "2026/27", "2627", "E0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fixtures[0].Corners == nil || fixtures[0].Corners.Home != 1 || fixtures[0].Corners.Away != 7 {
+		t.Fatalf("corners %+v", fixtures[0].Corners)
+	}
+	if fixtures[1].Corners != nil {
+		t.Fatal("a blank corner column must stay missing, not 0-0")
+	}
+}

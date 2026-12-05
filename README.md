@@ -178,15 +178,30 @@ Two kinds of price are stored, never mixed silently:
 
 The UI shows the bookmaker, the kind and the capture age on every selection.
 SportyBet's API returns HTTP 403 to server-side requests, so it stays on the
-browser-capture path rather than a bot. 1xBet is captured the same way for now:
-a JSON snapshot from the logged-in event page, imported with
+browser-capture path rather than a bot. General 1xBet markets can be imported as
+a JSON snapshot from the event page with
 `make import-odds FILE=...` and linked to the canonical fixture by team + date.
 
 The LiveScoreBet collector runs every five minutes for the Premier League, the
-UEFA Nations League and the Champions League. 1xBet's own event page only exposes the 1X2 tiles to the
-DOM (the remaining markets stay behind a client-side loader), so its capture is
-currently 1X2 only; expand the capture file's `quotes` as more markets become
-readable. Never guess a line or selection that the page did not show.
+UEFA Nations League and the Champions League.
+
+The corner board also captures 1xBet full-match total-corner prices through
+`GetGameZip`'s explicitly identified Corners sub-event, following its separate
+detail response when the parent returns only a reference. The sports-sync job
+`sync_onexbet_corner_odds` polls eligible live football every minute after each
+run finishes. Run a single capture with `sports-sync -onexbet-odds` (with the
+normal database environment). These append-only observations live in
+`corner_odds_captures` and `corner_odds_quotes`, including empty and suspended
+captures, and are returned as `corner_odds` on the live corner-board API.
+
+Each model line shows its matching bookmaker price separately from the model
+probability. Captures older than two minutes show stale; disappeared lines show
+unavailable. Cached responses keep their original observation time, and replaying
+one does not add another snapshot. Matching requires both normalized team names,
+the provider competition and a kickoff within 15 minutes, with exactly one
+canonical candidate. `/admin/health` exposes the import runs, latest captures,
+unmatched fixtures and unsupported market counts. The provider endpoint is
+undocumented; unsuccessful or unrecognized responses never refresh prices.
 
 ### Snapshot history
 
@@ -283,3 +298,22 @@ cannot read it directly. See
 2. Odds movement and range analytics once enough live snapshots exist.
 3. FotMob team/player statistics for prop markets.
 4. More competitions, each behind the market quality gate.
+
+### Paper-pick result verification
+
+Paper picks settle only from an explicitly completed regular-time response with
+both corner counts, matching the linked provider ID, home/away names and kickoff.
+Elapsed time, a silent feed, and the last live corner count are not final evidence.
+The settlement worker audits existing and pending picks every five minutes.
+Unavailable finals and conflicting sources remain pending with no final total;
+extra-time, awarded, void and quarter-line results require separate rules.
+
+`paper_pick_settlement_audits` preserves the previous pick record, normalized
+result, original provider response, response hash and verification reason for
+each change. The original saved decision context is never rewritten.
+Use `paper_pick_training_verified` for verified outcome labels; it excludes
+reconstructed records and changed decision context. Pushes retain their own
+label and must not be relabeled as wins or losses in binary training.
+`training_eligible` on the paper-pick API reports membership in this view.
+Verification establishes the recorded selection's outcome, not predictive
+performance or independent corroboration by multiple providers.

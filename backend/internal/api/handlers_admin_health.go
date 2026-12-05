@@ -158,6 +158,7 @@ func (s *Server) handleAdminHealth(w http.ResponseWriter, r *http.Request) {
 		"import_runs": runs,
 		"feeds":       feeds,
 		"collectors":  collectors,
+		"corner_odds": s.cornerOddsHealth(r.Context()),
 		"unmatched": map[string]int64{
 			"bookmaker_events": unmatchedBookmakerEvents,
 			"events":           unresolvedEvents,
