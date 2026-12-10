@@ -59,18 +59,14 @@ export function NotificationCenter({
       if (loading) return;
       loading = true;
       try {
-        const result = await getPaperSlips(500);
+        const result = await getPaperSlips(1);
         if (!active) return;
-        const counts = result.slips.reduce(
-          (total, slip) => {
-            for (const leg of slip.legs) {
-              if (leg.status === "pending") total.pending += 1;
-              if (leg.status === "needs_data") total.needsData += 1;
-            }
-            return total;
-          },
-          { pending: 0, needsData: 0 },
-        );
+        // Summary counts every slip in the table server-side; the legacy
+        // 500-slip fetch undercounted once open slips passed the cap.
+        const counts = {
+          pending: result.summary.pending,
+          needsData: result.summary.needs_data,
+        };
         setGameCounts(counts);
       } catch {
         // Keep the last fetched counts when a refresh temporarily fails.

@@ -354,24 +354,37 @@ type PendingPickEvent struct {
 	Kickoff    time.Time
 }
 
-// PendingPickEvents lists the events behind pending paper picks that have no
-// FotMob link yet. Those are the ones whose final result has never been looked
-// for, whichever day they were played.
+// PendingPickEvents lists the events behind unsettled paper picks and slip
+// legs that have no FotMob link yet. Those are the ones whose final result has
+// never been looked for, whichever day they were played. Slip legs are
+// included because most recorded slips have no single pick on the same
+// fixture: without them the bulk lookup never searched for their games, and
+// the slips stayed needs_data however often the pass ran. Needs-data records
+// are included for the same reason - that status only means the last look
+// found no verified pair, not that the fixture should never be looked for
+// again.
 func (im *Importer) PendingPickEvents(ctx context.Context) ([]PendingPickEvent, error) {
 	rows, err := im.pool.Query(ctx, `
-		SELECT DISTINCT ON (p.event_id)
-		       p.event_id, p.home_team_id, p.away_team_id, h.name, a.name,
+		SELECT DISTINCT ON (src.event_id)
+		       src.event_id, src.home_team_id, src.away_team_id, h.name, a.name,
 		       COALESCE(e.start_time, e.start_date::timestamptz)
-		FROM paper_picks p
-		JOIN teams h ON h.id = p.home_team_id
-		JOIN teams a ON a.id = p.away_team_id
-		JOIN events e ON e.id = p.event_id
-		WHERE p.status = 'pending'
-		  AND NOT EXISTS (
+		FROM (
+			SELECT event_id, home_team_id, away_team_id
+			FROM paper_picks
+			WHERE status IN ('pending', 'needs_data') AND event_id IS NOT NULL
+			UNION
+			SELECT event_id, home_team_id, away_team_id
+			FROM paper_slip_legs
+			WHERE status IN ('pending', 'needs_data') AND event_id IS NOT NULL
+		) src
+		JOIN teams h ON h.id = src.home_team_id
+		JOIN teams a ON a.id = src.away_team_id
+		JOIN events e ON e.id = src.event_id
+		WHERE NOT EXISTS (
 		      SELECT 1 FROM event_provider_ids x
 		      WHERE x.event_id = e.id AND x.provider = 'fotmob'
 		  )
-		ORDER BY p.event_id, p.id`)
+		ORDER BY src.event_id`)
 	if err != nil {
 		return nil, fmt.Errorf("pending pick events: %w", err)
 	}

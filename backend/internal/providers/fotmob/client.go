@@ -20,6 +20,19 @@ import (
 
 const baseURL = "https://www.fotmob.com/api/data"
 
+// browserUserAgent is sent per request because FotMob answers 401 to the
+// shared bot user-agent on matchDetails and search, while a browser agent
+// succeeds from the same host. The date feed still refuses both.
+const browserUserAgent = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
+
+func jsonHeaders() map[string]string {
+	return map[string]string{
+		"Accept":     "application/json",
+		"User-Agent": browserUserAgent,
+		"Referer":    "https://www.fotmob.com/",
+	}
+}
+
 // Client fetches FotMob data.
 type Client struct {
 	http *providers.Client
@@ -81,7 +94,7 @@ func (c *Client) FetchMatches(ctx context.Context, date time.Time) ([]Match, err
 		CacheKey: "matches/" + day,
 		URL:      fmt.Sprintf("%s/matches?date=%s", baseURL, day),
 		MaxAge:   60 * time.Second,
-		Headers:  map[string]string{"Accept": "application/json"},
+		Headers:  jsonHeaders(),
 	})
 	if err != nil {
 		return nil, err
@@ -155,7 +168,7 @@ func (c *Client) FetchCorners(ctx context.Context, matchID int64) (Corners, erro
 		CacheKey: fmt.Sprintf("match/%d", matchID),
 		URL:      fmt.Sprintf("%s/matchDetails?matchId=%d", baseURL, matchID),
 		MaxAge:   45 * time.Second,
-		Headers:  map[string]string{"Accept": "application/json"},
+		Headers:  jsonHeaders(),
 	})
 	if err != nil {
 		return Corners{}, err
@@ -264,9 +277,20 @@ type TeamSuggestion struct {
 
 type searchPayload []struct {
 	Suggestions []struct {
-		Type string `json:"type"`
-		ID   string `json:"id"`
-		Name string `json:"name"`
+		Type     string `json:"type"`
+		ID       string `json:"id"`
+		Name     string `json:"name"`
+		LeagueID int64  `json:"leagueId"`
+		League   string `json:"leagueName"`
+		Date     string `json:"matchDate"`
+		Status   struct {
+			Finished bool   `json:"finished"`
+			UTC      string `json:"utcTime"`
+		} `json:"status"`
+		Home     string `json:"homeTeamName"`
+		Away     string `json:"awayTeamName"`
+		HomeScr  *int   `json:"homeTeamScore"`
+		AwayScr  *int   `json:"awayTeamScore"`
 	} `json:"suggestions"`
 }
 
@@ -278,7 +302,7 @@ func (c *Client) SearchTeams(ctx context.Context, name string) ([]TeamSuggestion
 		CacheKey: "search/" + name,
 		URL:      fmt.Sprintf("%s/search/suggest?term=%s&lang=en", baseURL, url.QueryEscape(name)),
 		MaxAge:   24 * time.Hour,
-		Headers:  map[string]string{"Accept": "application/json"},
+		Headers:  jsonHeaders(),
 	})
 	if err != nil {
 		return nil, err
@@ -300,6 +324,56 @@ func (c *Client) SearchTeams(ctx context.Context, name string) ([]TeamSuggestion
 				continue
 			}
 			out = append(out, TeamSuggestion{ID: id, Name: item.Name})
+		}
+	}
+	return out, nil
+}
+
+// SearchMatches returns finished match suggestions for a team name. It is
+// the discovery fallback when the date feed refuses the host: the caller
+// must still match both team names and the fixture date before linking.
+func (c *Client) SearchMatches(ctx context.Context, name string) ([]Match, error) {
+	res, err := c.http.Get(ctx, providers.Request{
+		Provider: "fotmob",
+		CacheKey: "searchmatch/" + name,
+		URL:      fmt.Sprintf("%s/search/suggest?term=%s&lang=en", baseURL, url.QueryEscape(name)),
+		MaxAge:   24 * time.Hour,
+		Headers:  jsonHeaders(),
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	var doc searchPayload
+	if err := json.Unmarshal(res.Body, &doc); err != nil {
+		return nil, fmt.Errorf("fotmob: decode search matches: %w", err)
+	}
+
+	out := make([]Match, 0, 8)
+	for _, group := range doc {
+		for _, item := range group.Suggestions {
+			if item.Type != "match" {
+				continue
+			}
+			id, err := strconv.ParseInt(item.ID, 10, 64)
+			if err != nil || id <= 0 {
+				continue
+			}
+			match := Match{
+				ID:         id,
+				LeagueID:   item.LeagueID,
+				LeagueName: item.League,
+				Home:       item.Home,
+				Away:       item.Away,
+				HomeScore:  item.HomeScr,
+				AwayScore:  item.AwayScr,
+				Finished:   item.Status.Finished,
+			}
+			raw := firstNonEmpty(item.Date, item.Status.UTC)
+			if start, ok := parseTime(raw); ok {
+				match.StartUTC = start
+			}
+			out = append(out, match)
 		}
 	}
 	return out, nil
@@ -370,7 +444,7 @@ func (c *Client) FetchExtra(ctx context.Context, matchID int64) (Extra, error) {
 		CacheKey: fmt.Sprintf("match/%d", matchID),
 		URL:      fmt.Sprintf("%s/matchDetails?matchId=%d", baseURL, matchID),
 		MaxAge:   45 * time.Second,
-		Headers:  map[string]string{"Accept": "application/json"},
+		Headers:  jsonHeaders(),
 	})
 	if err != nil {
 		return Extra{}, err

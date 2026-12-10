@@ -16,6 +16,8 @@ type MatchStats struct {
 	Detail      string
 	HomeCorners *int
 	AwayCorners *int
+	HomeScore   *int
+	AwayScore   *int
 }
 
 type summaryPayload struct {
@@ -29,6 +31,7 @@ type summaryPayload struct {
 			} `json:"status"`
 			Competitors []struct {
 				HomeAway string `json:"homeAway"`
+				Score    string `json:"score"`
 				Team     struct {
 					ID string `json:"id"`
 				} `json:"team"`
@@ -89,11 +92,17 @@ func (c *Client) FetchMatchStats(ctx context.Context, competitionSlug, eventID s
 
 	homeID, awayID := "", ""
 	for _, team := range competition.Competitors {
+		var score *int
+		if value, err := strconv.Atoi(team.Score); err == nil {
+			score = &value
+		}
 		switch team.HomeAway {
 		case "home":
 			homeID = team.Team.ID
+			stats.HomeScore = score
 		case "away":
 			awayID = team.Team.ID
+			stats.AwayScore = score
 		}
 	}
 

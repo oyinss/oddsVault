@@ -18,8 +18,16 @@ func TestSideMatchesUsesExplicitAlias(t *testing.T) {
 	if sideMatches("Erzurumspor FK", "BB Erzurumspor", 99, "fotmob", aliases) {
 		t.Fatal("alias matched the wrong team id")
 	}
-	if sideMatches("Erzurumspor FK", "BB Erzurumspor", 42, "espn", aliases) {
+	// An explicit alias stays provider-scoped: a spelling that only matches
+	// through the alias row must not match for another provider. (A partial
+	// spelling such as "Erzurumspor" inside "BB Erzurumspor" matches for any
+	// provider by name rule; see TestFinalIdentityPartialSpellings.)
+	aliases["espn|sporting cp"] = 31
+	if sideMatches("Sporting CP", "Sporting Clube de Portugal", 31, "fotmob", aliases) {
 		t.Fatal("alias leaked across providers")
+	}
+	if !sideMatches("Sporting CP", "Sporting Clube de Portugal", 31, "espn", aliases) {
+		t.Fatal("provider alias refused")
 	}
 	if sideMatches("Some Other FC", "BB Erzurumspor", 42, "fotmob", aliases) {
 		t.Fatal("a near name matched without an alias")

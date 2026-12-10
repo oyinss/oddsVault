@@ -36,12 +36,13 @@ type ReconciliationCandidate struct {
 	EventStatus   string
 	Attempts      int
 	NextAttemptAt *time.Time
+	ESPNRef       string
 }
 
 const reconciliationSelect = `
 	SELECT e.id, hp.team_id, ap.team_id, h.name, a.name, COALESCE(cn.name, ''),
 	       COALESCE(e.start_time, e.start_date::timestamptz), COALESCE(e.start_date, '0001-01-01'::date), e.status,
-	       COALESCE(rs.attempts, 0), rs.next_attempt_at
+	       COALESCE(rs.attempts, 0), rs.next_attempt_at, COALESCE(cn.espn_code, cn.slug, '')
 	FROM events e
 	JOIN event_participants hp ON hp.event_id = e.id AND hp.role = 'home'
 	JOIN teams h ON h.id = hp.team_id
@@ -56,20 +57,26 @@ func scanReconciliationCandidate(row pgx.Row) (ReconciliationCandidate, error) {
 	err := row.Scan(&candidate.EventID, &candidate.HomeTeamID, &candidate.AwayTeamID,
 		&candidate.Home, &candidate.Away, &candidate.Competition,
 		&candidate.Kickoff, &candidate.EventDate, &candidate.EventStatus, &candidate.Attempts,
-		&candidate.NextAttemptAt)
+		&candidate.NextAttemptAt, &candidate.ESPNRef)
 	return candidate, err
 }
 
 // ReconciliationCandidates returns finished fixtures (or old unknown ones)
-// with an unresolved pick that are due for an attempt.
+// with an unresolved pick or slip leg that are due for an attempt.
 func (im *Importer) ReconciliationCandidates(ctx context.Context, now time.Time, limit int) ([]ReconciliationCandidate, error) {
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
 	rows, err := im.pool.Query(ctx, reconciliationSelect+`
-		WHERE EXISTS (
-		    SELECT 1 FROM paper_picks p
-		    WHERE p.event_id = e.id AND p.status IN ('pending', 'needs_data')
+		WHERE (
+		    EXISTS (
+		        SELECT 1 FROM paper_picks p
+		        WHERE p.event_id = e.id AND p.status IN ('pending', 'needs_data')
+		    )
+		    OR EXISTS (
+		        SELECT 1 FROM paper_slip_legs l
+		        WHERE l.event_id = e.id AND l.status IN ('pending', 'needs_data')
+		    )
 		)
 		  AND (
 		      e.status = 'finished'
@@ -138,6 +145,27 @@ func (im *Importer) RecordReconciliationAttempt(ctx context.Context, eventID int
 	return nil
 }
 
+// DeferReconciliation parks a fixture until the given time without counting
+// an attempt, for provider refusals that say nothing about the fixture.
+func (im *Importer) DeferReconciliation(ctx context.Context, eventID int64, until time.Time, reasonCode, detail, source string) error {
+	_, err := im.pool.Exec(ctx, `
+		INSERT INTO corner_reconciliation_state (
+			event_id, attempts, last_attempt_at, next_attempt_at,
+			last_reason_code, last_detail, last_data_source, updated_at)
+		VALUES ($1, 0, now(), $2, $3, $4, $5, now())
+		ON CONFLICT (event_id) DO UPDATE SET
+			next_attempt_at = $2,
+			last_reason_code = $3,
+			last_detail = $4,
+			last_data_source = $5,
+			updated_at = now()`,
+		eventID, until, nullableText(reasonCode), nullableText(detail), nullableText(source))
+	if err != nil {
+		return fmt.Errorf("defer reconciliation: %w", err)
+	}
+	return nil
+}
+
 // ResetReconciliation clears the backoff for a manual retry.
 func (im *Importer) ResetReconciliation(ctx context.Context, eventID int64) error {
 	if _, err := im.pool.Exec(ctx, `DELETE FROM corner_reconciliation_state WHERE event_id = $1`, eventID); err != nil {
@@ -146,8 +174,9 @@ func (im *Importer) ResetReconciliation(ctx context.Context, eventID int64) erro
 	return nil
 }
 
-// UnresolvedPickReason returns the current reason carried by a pick on the
-// fixture, so the job can store it next to the retry counter.
+// UnresolvedPickReason returns the current reason carried by an unresolved
+// pick or slip leg on the fixture, so the job can store it next to the retry
+// counter. Slip-only fixtures have no pick, so their leg reason is used.
 func (im *Importer) UnresolvedPickReason(ctx context.Context, eventID int64) (string, string) {
 	var code, detail *string
 	err := im.pool.QueryRow(ctx, `
@@ -155,6 +184,13 @@ func (im *Importer) UnresolvedPickReason(ctx context.Context, eventID int64) (st
 		FROM paper_picks
 		WHERE event_id = $1 AND status IN ('pending', 'needs_data')
 		ORDER BY id LIMIT 1`, eventID).Scan(&code, &detail)
+	if err != nil || code == nil {
+		err = im.pool.QueryRow(ctx, `
+			SELECT settlement_reason_code, settlement_detail
+			FROM paper_slip_legs
+			WHERE event_id = $1 AND status IN ('pending', 'needs_data')
+			ORDER BY id LIMIT 1`, eventID).Scan(&code, &detail)
+	}
 	if err != nil || code == nil {
 		return "", ""
 	}

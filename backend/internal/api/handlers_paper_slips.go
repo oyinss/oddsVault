@@ -52,6 +52,7 @@ type paperSlipLegResponse struct {
 	FinalTotal           *int     `json:"final_total"`
 	SettlementReasonCode *string  `json:"settlement_reason_code"`
 	SettlementDetail     *string  `json:"settlement_detail"`
+	Kickoff              *string  `json:"kickoff"`
 }
 
 type paperSlipResponse struct {
@@ -122,6 +123,10 @@ func toPaperSlipResponse(s store.PaperSlip) paperSlipResponse {
 			v := l.PriceCapturedAt.UTC().Format(time.RFC3339Nano)
 			row.PriceCapturedAt = &v
 		}
+		if l.Kickoff != nil {
+			v := l.Kickoff.UTC().Format(time.RFC3339Nano)
+			row.Kickoff = &v
+		}
 		if l.SelectedModelProbability != nil {
 			v := *l.SelectedModelProbability
 			row.ModelProbability = &v
@@ -160,17 +165,28 @@ func (s *Server) listPaperSlips(w http.ResponseWriter, r *http.Request) {
 			limit = parsed
 		}
 	}
+	status := ""
+	switch r.URL.Query().Get("status") {
+	case "pending", "needs_data", "won", "lost", "push", "void":
+		status = r.URL.Query().Get("status")
+	}
 	importer := store.NewImporter(s.pool, s.log)
-	slips, err := importer.ListPaperSlips(r.Context(), limit)
+	slips, err := importer.ListPaperSlips(r.Context(), limit, status)
 	if err != nil {
 		s.log.ErrorContext(r.Context(), "list paper slips", "error", err.Error())
 		writeError(w, r, http.StatusInternalServerError, "query_failed", "could not read paper slips")
 		return
 	}
-	summary := map[string]int{"pending": 0, "needs_data": 0, "won": 0, "lost": 0, "push": 0, "void": 0}
+	// The summary covers every slip in the table; counting only this page
+	// understated each status once the list grew past the fetch limit.
+	summary, err := importer.PaperSlipSummary(r.Context())
+	if err != nil {
+		s.log.ErrorContext(r.Context(), "paper slip summary", "error", err.Error())
+		writeError(w, r, http.StatusInternalServerError, "query_failed", "could not read paper slips")
+		return
+	}
 	items := make([]paperSlipResponse, 0, len(slips))
 	for _, slip := range slips {
-		summary[slip.Status]++
 		items = append(items, toPaperSlipResponse(slip))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{

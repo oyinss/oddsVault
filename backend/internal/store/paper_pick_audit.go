@@ -249,13 +249,63 @@ func sideMatches(providerName, canonical string, teamID int64, provider string, 
 		return true
 	}
 	key := normalize.FixtureKey(providerName)
-	if id, ok := aliases[provider+"|"+key]; ok && id == teamID {
+	// An explicit alias row decides on its own: when one provider spelling is
+	// recorded for a different team, the partial rule below must not resurrect
+	// it for this team.
+	if id, ok := aliases[provider+"|"+key]; ok {
+		return id == teamID
+	}
+	if id, ok := aliases["|"+key]; ok {
+		return id == teamID
+	}
+	// The caller has already required the exact linked provider id and a
+	// matching kickoff for this fixture, with both sides checked. A provider
+	// spelling that is the canonical name minus a legal-form prefix or
+	// suffix ("Toluca" for "Deportivo Toluca", "Emmen" for "SC Emmen"), or
+	// whose tokens all appear in the canonical name ("Liga de Quito" for
+	// "Liga Deportiva Universitaria de Quito"), is the same side under the
+	// importer's partial-matching rule. An abbreviation contraction such as
+	// "Sporting CP" still needs an explicit alias row above.
+	return partialTeamMatch(normalize.FixtureKey(canonical), key)
+}
+
+// partialTeamMatch reports whether two fixture keys can be the same side by
+// the partial-name rule: one whole key as a token prefix or suffix of the
+// other, or every token of the shorter key present in the longer one. The
+// women's marker must agree, so a men's key never matches a women's fixture.
+// Both keys must be non-empty fixture keys.
+func partialTeamMatch(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	if strings.HasSuffix(a, " w") != strings.HasSuffix(b, " w") {
+		return false
+	}
+	if a == b {
 		return true
 	}
-	if id, ok := aliases["|"+key]; ok && id == teamID {
+	if strings.HasPrefix(a, b+" ") || strings.HasPrefix(b, a+" ") ||
+		strings.HasSuffix(a, " "+b) || strings.HasSuffix(b, " "+a) {
 		return true
 	}
-	return false
+	small, large := a, b
+	if len(strings.Fields(a)) > len(strings.Fields(b)) {
+		small, large = b, a
+	}
+	smallFields := strings.Fields(small)
+	if len(smallFields) < 2 {
+		return false
+	}
+	largeSet := make(map[string]bool, len(strings.Fields(large)))
+	for _, token := range strings.Fields(large) {
+		largeSet[token] = true
+	}
+	for _, token := range smallFields {
+		if !largeSet[token] {
+			return false
+		}
+	}
+	return true
 }
 
 // failureReason picks the most specific reason for an unfinished settlement.

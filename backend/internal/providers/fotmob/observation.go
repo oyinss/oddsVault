@@ -96,7 +96,7 @@ func (c *Client) FetchObservation(ctx context.Context, matchID int64) (Observati
 		CacheKey: fmt.Sprintf("match/%d", matchID),
 		URL:      fmt.Sprintf("%s/matchDetails?matchId=%d", baseURL, matchID),
 		MaxAge:   45 * time.Second,
-		Headers:  map[string]string{"Accept": "application/json"},
+		Headers:  jsonHeaders(),
 	})
 	if err != nil {
 		return Observation{}, err

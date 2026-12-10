@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import {
@@ -15,6 +15,8 @@ import {
   faCircleCheck,
   faTicket,
   faUpRightFromSquare,
+  faCopy,
+  faCheck,
 } from "@fortawesome/free-solid-svg-icons";
 import { FontAwesomeIcon } from "@fortawesome/react-fontawesome";
 
@@ -69,13 +71,21 @@ const STATUS_ICON = {
 };
 
 function legSettlementSummary(leg: PaperSlipLeg): string {
+  const date = leg.kickoff
+    ? " · " +
+      new Intl.DateTimeFormat("en-GB", {
+        day: "numeric",
+        month: "short",
+        year: "numeric",
+      }).format(new Date(leg.kickoff))
+    : "";
   const total = leg.final_total;
   if (
     (leg.status === "won" || leg.status === "lost" || leg.status === "push") &&
     total !== null
   ) {
     if (leg.status === "push") {
-      return String(total) + " total corners · exactly the " + leg.line + " line";
+      return String(total) + " total corners · exactly the " + leg.line + " line" + date;
     }
     const resultWord =
       leg.status === "won"
@@ -85,7 +95,7 @@ function legSettlementSummary(leg: PaperSlipLeg): string {
         : leg.side === "under"
           ? "above"
           : "below";
-    return String(total) + " total corners · " + resultWord + " the " + leg.side + " " + leg.line + " line";
+    return String(total) + " total corners · " + resultWord + " the " + leg.side + " " + leg.line + " line" + date;
   }
   if (leg.status === "won" || leg.status === "lost" || leg.status === "push") {
     return STATUS_LABEL[leg.status] + " · verified final corner total unavailable";
@@ -115,9 +125,17 @@ export function PaperSlipsPanel() {
   const router = useRouter();
   const pathname = usePathname();
   const searchParams = useSearchParams();
+  const statusFromUrl = searchParams.get("slipStatus");
+  const statusFilter: PaperSlipStatus | null =
+    statusFromUrl && VALID_SLIP_STATUS.has(statusFromUrl)
+      ? (statusFromUrl as PaperSlipStatus)
+      : null;
+  // 100 newest matches the list pagination (10/page, Show more) without
+  // shipping the full 500-slip / ~870KB payload on every load and refresh.
+  // The status tiles count the whole table server-side regardless.
   const { data, loading, error, reload } = useApiData<PaperSlips | null>(
-    "my-bets-paper-slips",
-    () => getPaperSlips(500),
+    `my-bets-paper-slips-${statusFilter ?? "all"}`,
+    () => getPaperSlips(100, statusFilter ?? undefined),
     { refreshMs: 60000 },
   );
   const { data: liveData } = useApiData(
@@ -130,11 +148,6 @@ export function PaperSlipsPanel() {
   const [removing, setRemoving] = useState<number | null>(null);
   const [settlingLeg, setSettlingLeg] = useState<PaperSlipLeg | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const statusFromUrl = searchParams.get("slipStatus");
-  const statusFilter: PaperSlipStatus | null =
-    statusFromUrl && VALID_SLIP_STATUS.has(statusFromUrl)
-      ? (statusFromUrl as PaperSlipStatus)
-      : null;
   const query = searchParams.get("slipQ") ?? "";
   const [visible, setVisible] = useState(10);
   const [preview, setPreview] = useState<{
@@ -191,6 +204,32 @@ export function PaperSlipsPanel() {
 
   const summary = data.summary;
   const slips = data.slips;
+  // Your own settled legs on each fixture, newest first, so a live leg shows
+  // how past bets on the same game finished without opening the snapshot.
+  const legHistory = (() => {
+    const map = new Map<number, PaperSlipLeg[]>();
+    for (const slip of slips) {
+      for (const leg of slip.legs) {
+        if (leg.event_id === null) continue;
+        if (
+          leg.status !== "won" &&
+          leg.status !== "lost" &&
+          leg.status !== "push" &&
+          leg.status !== "void"
+        )
+          continue;
+        const list = map.get(leg.event_id) ?? [];
+        list.push(leg);
+        map.set(leg.event_id, list);
+      }
+    }
+    for (const list of map.values()) {
+      list.sort((a, b) =>
+        (b.kickoff ?? "").localeCompare(a.kickoff ?? ""),
+      );
+    }
+    return map;
+  })();
   const q = query.trim().toLowerCase();
   const filteredSlips = slips.filter((slip) => {
     if (statusFilter && slip.status !== statusFilter) return false;
@@ -331,6 +370,7 @@ export function PaperSlipsPanel() {
             <SlipCard
               key={slip.id}
               slip={slip}
+              legHistory={legHistory}
               liveMatches={liveData?.matches ?? []}
               stake={stake}
               removing={removing === slip.id}
@@ -593,6 +633,57 @@ function ManualSlipLegFinalForm({
   );
 }
 
+// CopyFixtureButton copies "Home vs Away - 9 Dec 2026" so the fixture can be
+// pasted straight into a search. It sits after the odds on each leg row.
+function CopyFixtureButton({ text }: { text: string }) {
+  const [copied, setCopied] = useState(false);
+  const timer = useRef<number | null>(null);
+
+  useEffect(
+    () => () => {
+      if (timer.current !== null) window.clearTimeout(timer.current);
+    },
+    [],
+  );
+
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      const area = document.createElement("textarea");
+      area.value = text;
+      area.style.position = "fixed";
+      area.style.opacity = "0";
+      document.body.appendChild(area);
+      area.select();
+      try {
+        document.execCommand("copy");
+      } finally {
+        area.remove();
+      }
+    }
+    setCopied(true);
+    if (timer.current !== null) window.clearTimeout(timer.current);
+    timer.current = window.setTimeout(() => setCopied(false), 1500);
+  }
+
+  return (
+    <button
+      type="button"
+      onClick={() => void copy()}
+      title={copied ? "Copied" : `Copy ${text}`}
+      aria-label={`Copy ${text}`}
+      className={`ml-auto grid size-5 shrink-0 place-items-center rounded border transition ${
+        copied
+          ? "border-turf-400/40 bg-turf-500/10 text-turf-300"
+          : "border-line text-mist-500 hover:border-turf-400/40 hover:text-turf-200"
+      }`}
+    >
+      <FontAwesomeIcon icon={copied ? faCheck : faCopy} className="size-2.5" />
+    </button>
+  );
+}
+
 function SlipCard({
   slip,
   liveMatches,
@@ -604,9 +695,11 @@ function SlipCard({
   onCancelSettle,
   onSettled,
   onPreviewLeg,
+  legHistory,
 }: {
   slip: PaperSlip;
   liveMatches: LiveCornerMatch[];
+  legHistory: Map<number, PaperSlipLeg[]>;
   stake: number;
   removing: boolean;
   onRemove: () => void;
@@ -677,18 +770,28 @@ function SlipCard({
             const finalOutcomeKnown =
               leg.final_total !== null &&
               (leg.status === "won" || leg.status === "lost" || leg.status === "push");
+            const playedAt = leg.kickoff ?? live?.kickoff ?? null;
+            const playedDate = playedAt
+              ? new Intl.DateTimeFormat("en-GB", {
+                  day: "numeric",
+                  month: "short",
+                  year: "numeric",
+                  hour: "2-digit",
+                  minute: "2-digit",
+                }).format(new Date(playedAt))
+              : null;
             const timeLabel = isLive
               ? live.remaining_minutes !== null
                 ? `${live.remaining_minutes} min left`
                 : live.clock || "clock unavailable"
               : finalOutcomeKnown || leg.event_status === "finished" || live?.event_status === "finished"
-                ? "finished"
+                ? playedDate ? `finished · ${playedDate}` : "finished"
                 : minutesToKickoff > 0
                   ? `kickoff in ${minutesToKickoff} min · ${new Intl.DateTimeFormat("en-GB", {
                       hour: "2-digit",
                       minute: "2-digit",
                     }).format(new Date(live!.kickoff))}`
-                  : live?.clock || "time unavailable";
+                  : playedDate ?? live?.clock ?? "time unavailable";
             return (
           <li
             key={leg.id}
@@ -761,6 +864,22 @@ function SlipCard({
                   </span>
                 );
               })()}
+              {(() => {
+                const raw = leg.kickoff ?? live?.kickoff ?? null;
+                if (!raw) return null;
+                const parsed = new Date(raw);
+                if (Number.isNaN(parsed.getTime())) return null;
+                const date = new Intl.DateTimeFormat("en-GB", {
+                  day: "numeric",
+                  month: "short",
+                  year: "numeric",
+                }).format(parsed);
+                return (
+                  <CopyFixtureButton
+                    text={`${leg.home} vs ${leg.away} - ${date}`}
+                  />
+                );
+              })()}
             </div>
             <div className="mt-1 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 font-mono text-[9px] tracking-widest uppercase">
               <p className="min-w-0 truncate text-mist-500">
@@ -774,6 +893,36 @@ function SlipCard({
             <p className={"mt-2 flex items-center justify-between gap-3 rounded-md border border-line bg-ink-900/40 px-2.5 py-1.5 font-mono text-[10px] font-semibold " + STATUS_TONE[leg.status]}>
               <span>{legSettlementSummary(leg)}</span>
               <span className="inline-flex shrink-0 items-center">
+                {(() => {
+                  const history = (leg.event_id !== null
+                    ? (legHistory.get(leg.event_id) ?? [])
+                    : []
+                  ).filter((h) => h.id !== leg.id);
+                  if (history.length === 0) return null;
+                  const fmt = (h: PaperSlipLeg) => {
+                    const day = h.kickoff
+                      ? new Intl.DateTimeFormat("en-GB", {
+                          day: "numeric",
+                          month: "short",
+                        }).format(new Date(h.kickoff))
+                      : "?";
+                    const total =
+                      h.final_total !== null ? ` · ${h.final_total}` : "";
+                    return `${day} · ${h.side === "over" ? "O" : "U"} ${h.line} @${h.odds.toFixed(2)}${total} · ${h.status.toUpperCase()}`;
+                  };
+                  return (
+                    <span
+                      className="ml-3 inline-flex max-w-[55%] items-center gap-1 truncate text-[9px] font-normal text-mist-400"
+                      title={history.slice(0, 5).map(fmt).join(" | ")}
+                    >
+                      <FontAwesomeIcon icon={faClock} className="size-2 shrink-0" aria-hidden="true" />
+                      <span className="truncate">
+                        {history.slice(0, 2).map(fmt).join(" · ")}
+                        {history.length > 2 ? ` · +${history.length - 2} more` : ""}
+                      </span>
+                    </span>
+                  );
+                })()}
                 <FontAwesomeIcon
                   icon={STATUS_ICON[leg.status]}
                   className="size-3 shrink-0"

@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
-import { Suspense } from "react";
+import { Suspense, useEffect, useState } from "react";
 
 import { LoadingNote } from "@/components/loading-note";
 import { SiteHeader } from "@/components/site-header";
@@ -94,6 +94,14 @@ function SnapshotsView() {
     () => getSnapshots({ kind, market, bookmaker, limit: 150 }),
   );
   const rows: SnapshotRow[] = data ?? [];
+  // Render one page of rows at a time: mounting all 150 table rows (with
+  // links) made this page hang on slower connections.
+  const PAGE_SIZE = 25;
+  const [visible, setVisible] = useState(PAGE_SIZE);
+  useEffect(() => {
+    setVisible(PAGE_SIZE);
+  }, [kind, market, bookmaker]);
+  const shown = rows.slice(0, visible);
 
   const link = (next: { kind?: string; market?: string; bookmaker?: string }) => {
     const query = new URLSearchParams();
@@ -176,7 +184,7 @@ function SnapshotsView() {
                 </tr>
               </thead>
               <tbody className="divide-y divide-line">
-                {rows.map((row, index) => (
+                {shown.map((row, index) => (
                   <tr key={`${row.event_id}-${row.market}-${row.selection}-${row.bookmaker}-${index}`} className="hover:bg-hover">
                     <td className="px-4 py-2.5 font-mono text-[11px] text-mist-400">
                       {formatAge(row.captured_at)}
@@ -221,6 +229,18 @@ function SnapshotsView() {
             </table>
           </div>
         )}
+
+        {shown.length < rows.length ? (
+          <div className="mt-4 text-center">
+            <button
+              type="button"
+              onClick={() => setVisible((v) => v + PAGE_SIZE)}
+              className="rounded-lg border border-line px-4 py-2 font-mono text-[11px] tracking-widest text-mist-300 uppercase transition hover:border-turf-400/40 hover:text-turf-200"
+            >
+              show more ({shown.length} of {rows.length})
+            </button>
+          </div>
+        ) : null}
 
         <p className="mt-6 max-w-3xl text-[11px] leading-relaxed text-mist-500">
           “Total goals” always means goals scored in the match (for example

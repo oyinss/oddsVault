@@ -51,9 +51,11 @@ export function PaperPicksPanel() {
   const router = useRouter();
   const pathname = usePathname();
 
+  // 50 is enough for the week/status views this panel renders; the full
+  // 200-row payload (~530KB) made the tab feel stuck on slow connections.
   const { data, loading, error, reload, cachedAt, attempts } = useApiData<PaperPicks | null>(
     "my-bets-paper",
-    () => getPaperPicks(200),
+    () => getPaperPicks(50),
     { refreshMs: 60000 },
   );
 

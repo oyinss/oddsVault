@@ -1662,6 +1662,7 @@ export type PaperSlipLeg = {
   final_total: number | null;
   settlement_reason_code: string | null;
   settlement_detail: string | null;
+  kickoff: string | null;
 };
 
 export type PaperSlip = {
@@ -1702,8 +1703,10 @@ export async function createPaperSlip(
   return (await res.json()) as PaperSlip;
 }
 
-export async function getPaperSlips(limit = 200): Promise<PaperSlips> {
-  return getJSON<PaperSlips>(`/api/v1/paper-slips?limit=${limit}`);
+export async function getPaperSlips(limit = 200, status?: string): Promise<PaperSlips> {
+  const qs = new URLSearchParams({ limit: String(limit) });
+  if (status) qs.set("status", status);
+  return getJSON<PaperSlips>(`/api/v1/paper-slips?${qs.toString()}`);
 }
 
 // Only an unsettled slip can be removed; a settled one keeps its audit trail.

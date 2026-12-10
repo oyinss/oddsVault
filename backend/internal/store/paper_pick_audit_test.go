@@ -209,6 +209,40 @@ func TestDateOnlyEvidenceIdentity(t *testing.T) {
 	}
 }
 
+func TestFinalIdentityPartialSpellings(t *testing.T) {
+	at := time.Date(2026, 12, 6, 3, 0, 0, 0, time.UTC)
+	// ESPN publishes the shortened club name; the linked provider id and the
+	// exact kickoff are already matched by the caller, so the partial
+	// spelling resolves to the canonical side.
+	final := providers.FinalCorners{ID: "espn-1", Home: "Cruz Azul", Away: "Toluca", Kickoff: at}
+	ok, detail := finalMatchesWithAlias(final, "espn-1", "Cruz Azul", "Deportivo Toluca", "Mexico. Liga MX", at, at, "espn", 11, 12, nil)
+	if !ok {
+		t.Fatalf("suffix spelling rejected: %s", detail)
+	}
+	// Every token of the provider spelling appears in the canonical name.
+	quito := providers.FinalCorners{ID: "espn-2", Home: "Liga de Quito", Away: "Independiente del Valle", Kickoff: at}
+	ok, detail = finalMatchesWithAlias(quito, "espn-2", "Liga Deportiva Universitaria de Quito", "Independiente del Valle", "Ecuador. Serie A", at, at, "espn", 21, 22, nil)
+	if !ok {
+		t.Fatalf("token-subset spelling rejected: %s", detail)
+	}
+	// An abbreviation contraction is not a partial spelling: it needs an
+	// explicit alias row.
+	sporting := providers.FinalCorners{ID: "espn-3", Home: "Sporting CP", Away: "Maritimo", Kickoff: at}
+	if ok, _ := finalMatchesWithAlias(sporting, "espn-3", "Sporting Clube de Portugal", "Maritimo", "Portugal. Primeira Liga", at, at, "espn", 31, 32, nil); ok {
+		t.Fatal("abbreviation accepted without an alias row")
+	}
+	aliases := map[string]int64{"espn|sporting cp": 31}
+	if ok, detail := finalMatchesWithAlias(sporting, "espn-3", "Sporting Clube de Portugal", "Maritimo", "Portugal. Primeira Liga", at, at, "espn", 31, 32, aliases); !ok {
+		t.Fatalf("explicit alias rejected: %s", detail)
+	}
+	// The women's marker must agree: a men's provider spelling must not
+	// settle a women's fixture by the partial rule.
+	womenFinal := providers.FinalCorners{ID: "espn-4", Home: "Arsenal", Away: "Chelsea", Kickoff: at}
+	if ok, _ := finalMatchesWithAlias(womenFinal, "espn-4", "Arsenal (Women)", "Chelsea (Women)", "Women's Super League", at, at, "espn", 41, 42, nil); ok {
+		t.Fatal("men's spelling accepted for a women's fixture")
+	}
+}
+
 func TestDecodeFinalEvidenceProviders(t *testing.T) {
 	body := []byte(`{"provider":"football-data","provider_event_id":"fd:x","date":"2026-11-15","home":"H","away":"A","full_time_corners":{"home":3,"away":5}}`)
 	for _, provider := range []string{"football-data", "open-matchday"} {

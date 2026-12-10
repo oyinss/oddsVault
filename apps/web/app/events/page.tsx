@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
-import { Suspense } from "react";
+import { Suspense, useEffect, useState } from "react";
 
 import { LoadingNote } from "@/components/loading-note";
 import { SiteHeader } from "@/components/site-header";
@@ -81,6 +81,14 @@ function EventsView() {
   // orders by proximity to today). On a status view the count would describe
   // that slice, not the day.
   const showTodayCount = isToday || status === "";
+  // Render pages of rows: mounting up to 200 full event rows at once made
+  // this page hang on slower connections.
+  const PAGE_SIZE = 30;
+  const [visible, setVisible] = useState(PAGE_SIZE);
+  useEffect(() => {
+    setVisible(PAGE_SIZE);
+  }, [isToday, status]);
+  const shownEvents = events.slice(0, visible);
 
   return (
     <>
@@ -195,11 +203,23 @@ function EventsView() {
 
         {events.length > 0 && (
           <ul className="mt-6 divide-y divide-line overflow-hidden rounded-2xl border border-line bg-ink-900/50">
-            {events.map((event) => (
+            {shownEvents.map((event) => (
               <EventRow key={event.id} event={event} />
             ))}
           </ul>
         )}
+
+        {shownEvents.length < events.length ? (
+          <div className="mt-4 text-center">
+            <button
+              type="button"
+              onClick={() => setVisible((v) => v + PAGE_SIZE)}
+              className="rounded-lg border border-line px-4 py-2 font-mono text-[11px] tracking-widest text-mist-300 uppercase transition hover:border-turf-400/40 hover:text-turf-200"
+            >
+              show more ({shownEvents.length} of {events.length})
+            </button>
+          </div>
+        ) : null}
 
         <p className="mt-6 max-w-3xl text-[11px] leading-relaxed text-mist-500">
           Kickoff times are converted from the provider&apos;s UTC instant to

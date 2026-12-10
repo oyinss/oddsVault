@@ -90,6 +90,43 @@ type scoreboard struct {
 	Events []scoreEvent `json:"events"`
 }
 
+// FetchScoreboardByCode returns the fixtures ESPN lists for one league code on
+// one calendar date (the YYYYMMDD form ESPN files by). It is a discovery read:
+// the caller still has to match both teams and the kickoff before linking a
+// fixture, and the settlement audit re-checks identity before any number is
+// trusted. A date near midnight can be filed under the neighbouring date, so
+// callers check the adjacent days too.
+func (c *Client) FetchScoreboardByCode(ctx context.Context, code, day string) ([]providers.LiveState, error) {
+	if code == "" || day == "" {
+		return nil, fmt.Errorf("espn: league code and date are required")
+	}
+	res, err := c.http.Get(ctx, providers.Request{
+		Provider: "espn",
+		CacheKey: "code/" + code + "/scoreboard/" + day,
+		URL:      fmt.Sprintf("%s/soccer/%s/scoreboard?dates=%s", baseURL, code, day),
+		MaxAge:   time.Hour,
+		Headers:  map[string]string{"Accept": "application/json"},
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	var doc scoreboard
+	if err := json.Unmarshal(res.Body, &doc); err != nil {
+		return nil, fmt.Errorf("espn: decode scoreboard: %w", err)
+	}
+
+	states := make([]providers.LiveState, 0, len(doc.Events))
+	for _, event := range doc.Events {
+		state, ok := buildState(event, "", "football")
+		if !ok {
+			continue
+		}
+		states = append(states, state)
+	}
+	return states, nil
+}
+
 // AllLiveEvent is one live fixture discovered on the all-soccer board, with the
 // ESPN league code it belongs to.
 type AllLiveEvent struct {

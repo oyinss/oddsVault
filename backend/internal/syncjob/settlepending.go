@@ -13,10 +13,15 @@ import (
 	"github.com/oyins/oddsvault/backend/internal/store"
 )
 
-// RunSettlePendingPicks looks for a full-time FotMob response for every pending
-// paper pick that has never been linked to FotMob, whichever day it was played.
-// The date feed is fetched once per day per run, and corners only for a fixture
-// that actually matches, so the work stays proportional to unresolved picks.
+// RunSettlePendingPicks looks for a full-time FotMob response for every
+// unsettled paper pick or slip leg that has never been linked to FotMob,
+// whichever day it was played. The date feed is fetched once per day per run
+// (a refused day is remembered, not re-asked for every fixture), and corners
+// only for a fixture that actually matches, so the work stays proportional to
+// unresolved records. When the date feed refuses the host or lists nothing
+// for the fixture, team-name search is the fallback discovery - the link it
+// finds is kept even if the corner fetch then fails, so a later pass only has
+// to read the corners.
 func (f *Football) RunSettlePendingPicks(ctx context.Context) error {
 	events, err := f.importer.PendingPickEvents(ctx)
 	if err != nil {
@@ -28,6 +33,7 @@ func (f *Football) RunSettlePendingPicks(ctx context.Context) error {
 
 	adapter := fotmob.New(f.http)
 	byDay := make(map[string][]fotmob.Match)
+	failedDay := make(map[string]bool)
 	var errs []error
 	found, saved := 0, 0
 
@@ -38,10 +44,14 @@ func (f *Football) RunSettlePendingPicks(ctx context.Context) error {
 		for offset := -1; offset <= 1; offset++ {
 			day := event.Kickoff.UTC().AddDate(0, 0, offset)
 			key := day.Format("2006-01-02")
+			if failedDay[key] {
+				continue
+			}
 			matches, ok := byDay[key]
 			if !ok {
 				matches, err = adapter.FetchMatches(ctx, day)
 				if err != nil {
+					failedDay[key] = true
 					errs = append(errs, fmt.Errorf("fotmob pending %s: %w", key, err))
 					continue
 				}
@@ -51,6 +61,23 @@ func (f *Football) RunSettlePendingPicks(ctx context.Context) error {
 		}
 
 		match := bestSettledMatch(event, candidates)
+		if match == nil {
+			// The date feed can refuse this host while search still answers.
+			// Discovery by team name is only a lead: the identity rule inside
+			// searchFinishedMatch has to agree before anything is linked.
+			match, err = f.searchFinishedMatch(ctx, adapter, store.ReconciliationCandidate{
+				EventID:    event.EventID,
+				HomeTeamID: event.HomeTeamID,
+				AwayTeamID: event.AwayTeamID,
+				Home:       event.Home,
+				Away:       event.Away,
+				Kickoff:    event.Kickoff,
+			})
+			if err != nil {
+				errs = append(errs, fmt.Errorf("fotmob pending search %d: %w", event.EventID, err))
+				continue
+			}
+		}
 		if match == nil {
 			continue
 		}
@@ -101,14 +128,53 @@ func bestSettledMatch(event store.PendingPickEvent, matches []fotmob.Match) *fot
 		if delta > bestDelta {
 			continue
 		}
-		if !sameTeamKey(homeKey, normalize.FixtureKey(match.Home)) ||
-			!sameTeamKey(awayKey, normalize.FixtureKey(match.Away)) {
+		if !discoveryTeamMatch(homeKey, normalize.FixtureKey(match.Home)) ||
+			!discoveryTeamMatch(awayKey, normalize.FixtureKey(match.Away)) {
 			continue
 		}
 		best = match
 		bestDelta = delta
 	}
 	return best
+}
+
+// discoveryTeamMatch decides whether a provider team spelling can be the same
+// side as our canonical key, for discovery lookups only. It accepts the strict
+// sameTeamKey spellings plus the case where the shorter name's tokens all
+// appear in the longer one ("Liga de Quito" inside "Liga Deportiva
+// Universitaria de Quito", "Emmen" inside "SC Emmen"): providers shorten
+// legal-form and institutional prefixes that our bookmaker feed keeps. The
+// women's marker must agree, so a women's fixture is never linked from the
+// men's game with the same club name. Settlement still re-checks identity
+// with aliases before any corner pair is trusted.
+func discoveryTeamMatch(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	if strings.HasSuffix(a, " w") != strings.HasSuffix(b, " w") {
+		return false
+	}
+	if sameTeamKey(a, b) {
+		return true
+	}
+	small, large := a, b
+	if len(strings.Fields(a)) > len(strings.Fields(b)) {
+		small, large = b, a
+	}
+	smallFields := strings.Fields(small)
+	if len(smallFields) < 2 {
+		return false
+	}
+	largeSet := make(map[string]bool, len(strings.Fields(large)))
+	for _, token := range strings.Fields(large) {
+		largeSet[token] = true
+	}
+	for _, token := range smallFields {
+		if !largeSet[token] {
+			return false
+		}
+	}
+	return true
 }
 
 // sameTeamKey mirrors the importer's partial matching: exact, a five-letter

@@ -64,6 +64,7 @@ type PaperSlipLeg struct {
 	SettlementRule           *string
 	SettlementReasonCode     *string
 	SettlementDetail         *string
+	Kickoff                  *time.Time
 }
 
 // PaperSlipLegInput is the frozen decision context for one leg. Numbers are
@@ -185,7 +186,8 @@ const paperSlipLegSelect = `
 	       l.model_over, l.model_under, l.selected_model_probability,
 	       l.form_sample, l.prior_source, l.status, l.final_total, l.settled_at,
 	       l.settlement_rule, l.settlement_reason_code, l.settlement_detail,
-	       e.status, r.home_score, r.away_score
+	       e.status, r.home_score, r.away_score,
+	       COALESCE(e.start_time, e.start_date::timestamptz)
 	FROM paper_slip_legs l
 	JOIN competitions cn ON cn.id = l.competition_id
 	JOIN teams h ON h.id = l.home_team_id
@@ -218,15 +220,45 @@ func (im *Importer) GetPaperSlip(ctx context.Context, id int64) (*PaperSlip, err
 	return s, nil
 }
 
-// ListPaperSlips returns recent slips, newest first, with their legs attached.
-func (im *Importer) ListPaperSlips(ctx context.Context, limit int) ([]PaperSlip, error) {
+// PaperSlipSummary counts slips by status over the whole table, so the
+// filter tiles stay correct even though the list itself is capped.
+func (im *Importer) PaperSlipSummary(ctx context.Context) (map[string]int, error) {
+	rows, err := im.pool.Query(ctx, `SELECT status, count(*) FROM paper_slips GROUP BY status`)
+	if err != nil {
+		return nil, fmt.Errorf("paper slip summary: %w", err)
+	}
+	defer rows.Close()
+	summary := map[string]int{"pending": 0, "needs_data": 0, "won": 0, "lost": 0, "push": 0, "void": 0}
+	for rows.Next() {
+		var status string
+		var n int
+		if err := rows.Scan(&status, &n); err != nil {
+			return nil, fmt.Errorf("scan paper slip summary: %w", err)
+		}
+		summary[status] = n
+	}
+	return summary, rows.Err()
+}
+
+// ListPaperSlips returns recent slips, newest first, with their legs
+// attached. A non-empty status filters server-side, so older won/lost slips
+// stay reachable once the unfiltered list outgrows the fetch cap.
+func (im *Importer) ListPaperSlips(ctx context.Context, limit int, status string) ([]PaperSlip, error) {
 	if limit < 1 {
 		limit = 200
 	}
 	if limit > 500 {
 		limit = 500
 	}
-	rows, err := im.pool.Query(ctx, paperSlipSelect+` ORDER BY s.created_at DESC, s.id DESC LIMIT $1`, limit)
+	query := paperSlipSelect
+	args := []any{}
+	if status != "" {
+		query += ` WHERE s.status = $1`
+		args = append(args, status)
+	}
+	query += fmt.Sprintf(` ORDER BY s.created_at DESC, s.id DESC LIMIT $%d`, len(args)+1)
+	args = append(args, limit)
+	rows, err := im.pool.Query(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("list paper slips: %w", err)
 	}
@@ -277,7 +309,7 @@ func (im *Importer) slipLegs(ctx context.Context, slipIDs []int64) (map[int64][]
 			&l.SelectedModelProbability, &l.FormSample, &l.PriorSource,
 			&l.Status, &l.FinalTotal, &l.SettledAt, &l.SettlementRule,
 			&l.SettlementReasonCode, &l.SettlementDetail, &l.EventStatus,
-			&l.HomeScore, &l.AwayScore); err != nil {
+			&l.HomeScore, &l.AwayScore, &l.Kickoff); err != nil {
 			return nil, fmt.Errorf("scan paper slip leg: %w", err)
 		}
 		out[l.SlipID] = append(out[l.SlipID], l)
@@ -551,7 +583,14 @@ func (im *Importer) SettlePaperSlips(ctx context.Context) (int64, error) {
 		JOIN paper_slips s ON s.id = l.slip_id
 		LEFT JOIN events e ON e.id = l.event_id
 		LEFT JOIN fixture_corner_outcomes o ON o.event_id = l.event_id
-		WHERE s.status IN ('pending','needs_data')
+		WHERE l.status IN ('pending','needs_data')
+		   OR (EXISTS (
+		         SELECT 1 FROM fixture_corner_outcomes o2
+		         WHERE o2.event_id = l.event_id
+		           AND o2.verification_status = 'verified'
+		           AND o2.full_time_home_corners IS NOT NULL
+		           AND o2.full_time_away_corners IS NOT NULL)
+		       AND l.status NOT IN ('won','lost','push','void'))
 		ORDER BY l.slip_id, l.leg_number
 		FOR UPDATE OF l`)
 	if err != nil {

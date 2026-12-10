@@ -38,6 +38,9 @@ const REASON_LABEL: Record<string, string> = {
 
 export default function ReconciliationPage() {
   const [rows, setRows] = useState<ReconciliationRow[]>([]);
+  // Page the table: mounting all 200 rows at once made this admin page hang.
+  const PAGE_SIZE = 25;
+  const [visible, setVisible] = useState(PAGE_SIZE);
   const [counts, setCounts] = useState<Record<string, number>>({});
   const [reason, setReason] = useState("");
   const [provider, setProvider] = useState("");
@@ -218,7 +221,7 @@ export default function ReconciliationPage() {
                 </tr>
               </thead>
               <tbody>
-                {rows.map((row) => (
+                {rows.slice(0, visible).map((row) => (
                   <tr key={row.pick_id} className="border-b border-line/60 last:border-0">
                     <td className="max-w-[260px] px-3 py-2">
                       <span className="block truncate text-mist-200">
@@ -274,6 +277,18 @@ export default function ReconciliationPage() {
             </table>
           </div>
         ) : null}
+
+        {visible < rows.length ? (
+          <div className="mt-4 text-center">
+            <button
+              type="button"
+              onClick={() => setVisible((v) => v + PAGE_SIZE)}
+              className="rounded-lg border border-line px-4 py-2 font-mono text-[11px] tracking-widest text-mist-300 uppercase transition hover:border-turf-400/40 hover:text-turf-200"
+            >
+              show more ({Math.min(visible, rows.length)} of {rows.length})
+            </button>
+          </div>
+        ) : null}
       </main>
     </>
   );
@@ -285,7 +300,7 @@ export default function ReconciliationPage() {
 function SlipNeedsDataPanel() {
   const { data, loading } = useApiData<PaperSlips | null>(
     "admin-paper-slips",
-    () => getPaperSlips(200),
+    () => getPaperSlips(100),
     { refreshMs: 60000 },
   );
   const needing = (data?.slips ?? []).filter(
