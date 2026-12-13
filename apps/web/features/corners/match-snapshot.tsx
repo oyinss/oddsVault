@@ -622,6 +622,7 @@ const PLAYED_BY: Record<string, { label: string; cls: string }> = {
   oyins: { label: "Oyins", cls: "border-turf-400/40 text-turf-300" },
   agent: { label: "Agent", cls: "border-line text-mist-300" },
   paper: { label: "Paper", cls: "border-line text-mist-300" },
+  slip: { label: "Slip", cls: "border-turf-400/40 text-turf-300" },
   unknown: { label: "Unlabelled", cls: "border-line text-mist-500" },
 };
 
@@ -712,29 +713,29 @@ function PlayedPanel({
     pick_minute?: number;
   }>;
 }) {
-  return (
-    <div className="min-w-0">
-      <p className="truncate font-mono text-[9px] tracking-widest text-mist-500 uppercase">
-        your last 5 legs
-      </p>
-      {recent.length === 0 ? (
-        <p className="mt-1 text-[10px] text-mist-500">
-          no linked corner legs on record
-        </p>
-      ) : (
-        <ul className="mt-1 space-y-0.5 font-mono text-[10px]">
-          {recent.map((leg, index) => {
+  type Leg = (typeof recent)[number];
+  const isSettled = (leg: Leg) =>
+    leg.status === "won" ||
+    leg.status === "lost" ||
+    leg.status === "push" ||
+    leg.status === "void";
+  const settledLegs = recent.filter(isSettled);
+  const openLegs = recent.filter((leg) => !isSettled(leg));
+  // Settled legs carry a known outcome and drive the decision; open legs
+  // (pending / needs data) sit in their own section underneath so fresh
+  // pendings never push outcomes off the card.
+  const renderLeg = (leg: Leg, index: number) => {
             const source =
               PLAYED_BY[leg.by ?? "unknown"] ?? PLAYED_BY.unknown;
-            const settled =
-              leg.status === "won" ||
-              leg.status === "lost" ||
-              leg.status === "push" ||
-              leg.status === "void";
+            const settled = isSettled(leg);
             // The player badge rides the second line, so the first line keeps
             // the same four columns as a stored-form row.
             const playerChip =
-              leg.by && leg.by !== "unknown" && leg.by !== "agent" ? (
+              leg.by &&
+              leg.by !== "unknown" &&
+              leg.by !== "agent" &&
+              leg.by !== "paper" &&
+              leg.by !== "slip" ? (
                 <Link
                   href={`/u?name=${encodeURIComponent(leg.by)}`}
                   title={`Open ${source.label}'s profile`}
@@ -815,9 +816,34 @@ function PlayedPanel({
                 </div>
               </li>
             );
-          })}
+  };
+
+  return (
+    <div className="min-w-0">
+      <p className="truncate font-mono text-[9px] tracking-widest text-mist-500 uppercase">
+        your last 5 legs
+      </p>
+      {recent.length === 0 ? (
+        <p className="mt-1 text-[10px] text-mist-500">
+          no linked corner legs on record
+        </p>
+      ) : settledLegs.length === 0 ? (
+        <p className="mt-1 text-[10px] text-mist-500">no settled legs yet</p>
+      ) : (
+        <ul className="mt-1 space-y-0.5 font-mono text-[10px]">
+          {settledLegs.map((leg, index) => renderLeg(leg, index))}
         </ul>
       )}
+      {openLegs.length > 0 ? (
+        <>
+          <p className="mt-2 truncate font-mono text-[9px] tracking-widest text-flag-400 uppercase">
+            pending - no outcome yet ({openLegs.length})
+          </p>
+          <ul className="mt-1 space-y-0.5 font-mono text-[10px]">
+            {openLegs.map((leg, index) => renderLeg(leg, index))}
+          </ul>
+        </>
+      ) : null}
     </div>
   );
 }

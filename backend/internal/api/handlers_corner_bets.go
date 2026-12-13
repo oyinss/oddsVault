@@ -10,9 +10,10 @@ import (
 
 // Corner bet history answers one question on the match page: when I have bet
 // corner totals on this competition, these teams, or both sides of this fixture
-// before, how did it go? It counts legs from the personal bet journal only.
-// Accumulator legs are counted as legs but never turned into money, because a
-// slip's profit does not belong to one leg.
+// before, how did it go? It counts legs from the personal bet journal and from
+// paper slips (the single games recorded inside slips). Accumulator legs are
+// counted as legs but never turned into money, because a slip's profit does
+// not belong to one leg.
 
 type cornerBetSide struct {
 	Legs    int `json:"legs"`
@@ -202,7 +203,7 @@ type matchBetRecent struct {
 	Date   *string  `json:"date"`
 	Scope  string   `json:"scope"`
 	// By names who played it: emife, oyins or agent from the journal, paper for
-	// a pick recorded on this board.
+	// a pick recorded on this board, slip for a game inside a paper slip.
 	By string `json:"by"`
 	// The settled match, so a row can be read against what actually happened.
 	// Total is the pair of published corner counts; the halves come from our
@@ -296,6 +297,13 @@ func (s *Server) attachMatchBetHistory(ctx context.Context, matches []liveCorner
 	if err != nil {
 		s.log.ErrorContext(ctx, "board league-only bet history", "error", err.Error())
 	}
+
+	// Paper-slip legs join the same stream (by = "slip"), scoped to the
+	// leagues and teams on this board so teams played only inside slips
+	// still show their outcome here. final_total is the graded pair; the
+	// stats lateral only fills legs settled before grading existed.
+	slipLegs := s.slipLegsForBoard(ctx, matches)
+	legs = append(legs, slipLegs...)
 
 	paperByEvent := s.paperPicksForBoard(ctx, matches)
 
@@ -405,7 +413,11 @@ func (s *Server) attachMatchBetHistory(ctx context.Context, matches []liveCorner
 			history.Recent = append(history.Recent, pick)
 		}
 		if history.Legs > 0 || len(history.Recent) > 0 {
-			// Newest first, then keep the five the card can show.
+			// Newest first, then split by whether the outcome is known:
+			// the card shows the last five settled legs (the ones a
+			// decision can be read from) plus up to three open legs in
+			// their own pending section, instead of fresh pending legs
+			// pushing every outcome off the list.
 			sort.SliceStable(history.Recent, func(i, j int) bool {
 				left, right := "", ""
 				if history.Recent[i].Date != nil {
@@ -416,9 +428,22 @@ func (s *Server) attachMatchBetHistory(ctx context.Context, matches []liveCorner
 				}
 				return left > right
 			})
-			if len(history.Recent) > 5 {
-				history.Recent = history.Recent[:5]
+			var settled, open []matchBetRecent
+			for _, leg := range history.Recent {
+				switch leg.Status {
+				case "won", "lost", "push", "void":
+					settled = append(settled, leg)
+				default:
+					open = append(open, leg)
+				}
 			}
+			if len(settled) > 5 {
+				settled = settled[:5]
+			}
+			if len(open) > 3 {
+				open = open[:3]
+			}
+			history.Recent = append(settled, open...)
 			match.BetHistory = &history
 		}
 	}
@@ -440,6 +465,83 @@ func (r *matchBetRecent) applyResult(total, firstHalf *int) {
 	}
 	r.FirstHalf = firstHalf
 	r.SecondHalf = &second
+}
+
+// slipLegsForBoard returns paper-slip legs touching this board's leagues or
+// either team, shaped like journal legs so the same tally/recent logic
+// applies. The graded final_total wins over the stats total when both exist.
+func (s *Server) slipLegsForBoard(ctx context.Context, matches []liveCornerMatch) []journalLegRow {
+	compSeen := map[int64]bool{}
+	teamSeen := map[int64]bool{}
+	var compIDs, teamIDs []int64
+	for _, match := range matches {
+		if !compSeen[match.CompetitionID] {
+			compSeen[match.CompetitionID] = true
+			compIDs = append(compIDs, match.CompetitionID)
+		}
+		for _, id := range []int64{match.Home.ID, match.Away.ID} {
+			if id != 0 && !teamSeen[id] {
+				teamSeen[id] = true
+				teamIDs = append(teamIDs, id)
+			}
+		}
+	}
+	if len(compIDs) == 0 && len(teamIDs) == 0 {
+		return nil
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT l.side, l.status, l.competition_id, l.home_team_id, l.away_team_id,
+		       l.line::float8, l.odds::float8, to_char(e.start_date, 'YYYY-MM-DD'),
+		       e.id,
+		       COALESCE(l.final_total, CASE WHEN fin.n = 2 THEN fin.total END),
+		       fh.first_half
+		FROM paper_slip_legs l
+		JOIN events e ON e.id = l.event_id
+		LEFT JOIN LATERAL (
+			SELECT count(s2.corners) AS n, sum(s2.corners)::int AS total
+			FROM team_match_stats s2
+			WHERE s2.event_id = e.id AND s2.corners IS NOT NULL
+		) fin ON true
+		LEFT JOIN LATERAL (
+			SELECT cs.total_corners AS first_half
+			FROM corner_snapshots cs
+			WHERE cs.event_id = e.id
+			  AND cs.minute IS NOT NULL
+			  AND cs.minute <= 45
+			  AND EXISTS (
+			      SELECT 1 FROM corner_snapshots c2
+			      WHERE c2.event_id = e.id AND c2.minute > 45
+			  )
+			ORDER BY cs.minute DESC, cs.captured_at DESC
+			LIMIT 1
+		) fh ON true
+		WHERE l.event_id IS NOT NULL
+		  AND (l.competition_id = ANY($1::bigint[])
+		       OR l.home_team_id = ANY($2::bigint[])
+		       OR l.away_team_id = ANY($2::bigint[]))
+		ORDER BY e.start_date DESC, l.id DESC`, compIDs, teamIDs)
+	if err != nil {
+		s.log.ErrorContext(ctx, "board slip leg history", "error", err.Error())
+		return nil
+	}
+	defer rows.Close()
+
+	var out []journalLegRow
+	for rows.Next() {
+		var leg journalLegRow
+		if err := rows.Scan(&leg.side, &leg.status, &leg.competitionID, &leg.homeID, &leg.awayID,
+			&leg.line, &leg.odds, &leg.placedAt, &leg.eventID, &leg.total, &leg.firstHalf); err != nil {
+			s.log.ErrorContext(ctx, "scan board slip leg", "error", err.Error())
+			return out
+		}
+		by := "slip"
+		leg.placedBy = &by
+		out = append(out, leg)
+	}
+	if err := rows.Err(); err != nil {
+		s.log.ErrorContext(ctx, "iterate board slip legs", "error", err.Error())
+	}
+	return out
 }
 
 // paperPicksForBoard returns the picks already recorded on these live matches,
