@@ -40,6 +40,7 @@ import {
   type Totals,
 } from "@/features/my-bets/derive";
 import { FilterBar } from "@/features/my-bets/filter-bar";
+import { downloadCsv } from "@/features/my-bets/filter-panel";
 import { Icon, type IconName } from "@/features/my-bets/icons";
 import { MarketTable } from "@/features/my-bets/market-table";
 import { PaperPicksPanel } from "@/features/my-bets/paper-picks-panel";
@@ -255,6 +256,26 @@ function MyBetsContent() {
               dirty={dirty}
               bookmakers={bookmakerOptions}
               competitions={competitionOptions}
+              onExport={() =>
+                downloadCsv(
+                  "slip-bets.csv",
+                  [
+                    "placed_at,bookmaker,status,type,stake,odds,profit,legs",
+                    ...filtered.map((bet) =>
+                      [
+                        bet.placed_at ?? "",
+                        JSON.stringify(bet.bookmaker),
+                        bet.status,
+                        bet.bet_type ?? "",
+                        bet.stake ?? "",
+                        bet.combined_odds ?? "",
+                        bet.profit_loss ?? "",
+                        bet.legs.length,
+                      ].join(","),
+                    ),
+                  ],
+                )
+              }
             />
 
             <div className="mt-4 flex flex-wrap items-center gap-2">

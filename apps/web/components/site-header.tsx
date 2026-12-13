@@ -42,9 +42,9 @@ const NAV: {
 }[] = [
   { label: "Events", href: "/events", ready: true, icon: faCalendarDays },
   { label: "Live", href: "/live", ready: true, icon: faTowerBroadcast },
-  { label: "Corners", href: "/corners", ready: true, icon: faBullseye },
   { label: "Odds", href: "/odds", ready: true, icon: faChartLine },
   { label: "Snapshots", href: "/snapshots", ready: true, icon: faClockRotateLeft },
+  { label: "Corners", href: "/corners", ready: true, icon: faBullseye },
   {
     label: "My Bets",
     href: "/my-bets",
@@ -60,6 +60,7 @@ const NAV: {
   { label: "Picks", href: "/model-picks", ready: true, icon: faWandMagicSparkles },
   { label: "Analytics", href: "/analytics", ready: true, icon: faChartColumn },
   { label: "Health", href: "/admin/health", ready: true, icon: faHeartPulse },
+  { label: "Strategies", href: "/admin/strategies", ready: true, icon: faChartColumn },
   { label: "Settings", href: "/settings", ready: true, icon: faGear },
 ];
 

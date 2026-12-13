@@ -21,6 +21,7 @@ import {
 import { FontAwesomeIcon } from "@fortawesome/react-fontawesome";
 
 import { LoadingNote } from "@/components/loading-note";
+import { FilterPanel, downloadCsv } from "./filter-panel";
 import {
   MatchHeader,
   MatchHeaderSummary,
@@ -34,6 +35,7 @@ import {
   getLiveCornerMatch,
   getLiveCorners,
   getPaperSlips,
+  getPaperSlipWeeks,
   setManualSlipLegFinal,
   type LiveCornerMatch,
   type PaperSlip,
@@ -130,14 +132,59 @@ export function PaperSlipsPanel() {
     statusFromUrl && VALID_SLIP_STATUS.has(statusFromUrl)
       ? (statusFromUrl as PaperSlipStatus)
       : null;
-  // 100 newest matches the list pagination (10/page, Show more) without
-  // shipping the full 500-slip / ~870KB payload on every load and refresh.
-  // The status tiles count the whole table server-side regardless.
+  // The fetch follows the date preset (server-filtered by created_at), so
+  // picking a week or month lists that period even when it is not on the
+  // newest page. 100 rows paginate locally (10/page, Show more).
+  const [datePreset, setDatePreset] = useState<"all" | "today" | "week" | "month" | "lastmonth" | "custom">("all");
+  const [startDate, setStartDate] = useState("");
+  const [endDate, setEndDate] = useState("");
+  const [weekValue, setWeekValue] = useState("");
+  const [dateMonth, setDateMonth] = useState("");
+  const [dateYear, setDateYear] = useState("");
+  const dateRange = (() => {
+    const key = (d: Date) =>
+      `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+    const nextDay = (day: string) => {
+      const d = new Date(day + "T00:00:00");
+      d.setDate(d.getDate() + 1);
+      return key(d);
+    };
+    if (startDate || endDate) return { from: startDate || undefined, to: endDate ? nextDay(endDate) : undefined };
+    const now = new Date();
+    if (datePreset === "today") return { from: key(now), to: nextDay(key(now)) };
+    if (datePreset === "week") {
+      const monday = new Date(now);
+      monday.setDate(monday.getDate() - ((monday.getDay() + 6) % 7));
+      return { from: key(monday), to: nextDay(key(new Date(monday.getTime() + 6 * 86400000))) };
+    }
+    if (datePreset === "month") {
+      const first = new Date(now.getFullYear(), now.getMonth(), 1);
+      const next = new Date(now.getFullYear(), now.getMonth() + 1, 1);
+      return { from: key(first), to: key(next) };
+    }
+    if (datePreset === "lastmonth") {
+      const first = new Date(now.getFullYear(), now.getMonth() - 1, 1);
+      const next = new Date(now.getFullYear(), now.getMonth(), 1);
+      return { from: key(first), to: key(next) };
+    }
+    if (dateMonth || dateYear) {
+      const year = dateYear ? Number(dateYear) : now.getFullYear();
+      if (dateMonth) {
+        const first = new Date(year, Number(dateMonth) - 1, 1);
+        const next = new Date(year, Number(dateMonth), 1);
+        return { from: key(first), to: key(next) };
+      }
+      return { from: `${year}-01-01`, to: `${year + 1}-01-01` };
+    }
+    return {};
+  })();
   const { data, loading, error, reload } = useApiData<PaperSlips | null>(
-    `my-bets-paper-slips-${statusFilter ?? "all"}`,
-    () => getPaperSlips(100, statusFilter ?? undefined),
+    `my-bets-paper-slips-${statusFilter ?? "all"}-${dateRange.from ?? ""}-${dateRange.to ?? ""}`,
+    () => getPaperSlips(100, statusFilter ?? undefined, 0, dateRange.from, dateRange.to),
     { refreshMs: 60000 },
   );
+  const { data: weeksData } = useApiData("my-bets-paper-slip-weeks", getPaperSlipWeeks, {});
+  const serverWeeks = weeksData ?? [];
   const { data: liveData } = useApiData(
     "my-bets-live-corner-counts",
     () => getLiveCorners(9.5),
@@ -145,11 +192,43 @@ export function PaperSlipsPanel() {
   );
   const { user } = useAuthUser();
   const stake = user?.paper_stake && user.paper_stake > 0 ? user.paper_stake : 1000;
+  const [appended, setAppended] = useState<PaperSlip[]>([]);
+  const [loadingMore, setLoadingMore] = useState(false);
+  useEffect(() => {
+    setAppended([]);
+  }, [statusFilter]);
   const [removing, setRemoving] = useState<number | null>(null);
   const [settlingLeg, setSettlingLeg] = useState<PaperSlipLeg | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const query = searchParams.get("slipQ") ?? "";
   const [visible, setVisible] = useState(10);
+  const todayKey = () => {
+    const now = new Date();
+    return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+  };
+  const applyPreset = (next: "all" | "today" | "week" | "month" | "lastmonth" | "custom") => {
+    setDatePreset(next);
+    const now = new Date();
+    const key = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+    if (next === "today") {
+      setStartDate(key(now));
+      setEndDate(key(now));
+    } else if (next === "week") {
+      const monday = new Date(now);
+      monday.setDate(monday.getDate() - ((monday.getDay() + 6) % 7));
+      const sunday = new Date(monday);
+      sunday.setDate(sunday.getDate() + 6);
+      setStartDate(key(monday));
+      setEndDate(key(sunday));
+    } else if (next === "month") {
+      setDateMonth(String(now.getMonth() + 1).padStart(2, "0"));
+      setDateYear(String(now.getFullYear()));
+    } else if (next === "lastmonth") {
+      const prev = new Date(now.getFullYear(), now.getMonth() - 1, 1);
+      setDateMonth(String(prev.getMonth() + 1).padStart(2, "0"));
+      setDateYear(String(prev.getFullYear()));
+    }
+  };
   const [preview, setPreview] = useState<{
     eventId: number;
     line: number;
@@ -203,14 +282,18 @@ export function PaperSlipsPanel() {
   }
 
   const summary = data.summary;
-  const slips = data.slips;
+  const slips = [...data.slips, ...appended];
+  const totalSlips = Object.values(summary).reduce((a, b) => a + b, 0);
   // Your own settled legs on each fixture, newest first, so a live leg shows
   // how past bets on the same game finished without opening the snapshot.
+  // History by fixture, then by team name, then by competition — newest
+  // first — so every leg card shows the recent legs on that game/team.
   const legHistory = (() => {
-    const map = new Map<number, PaperSlipLeg[]>();
+    const byEvent = new Map<number, PaperSlipLeg[]>();
+    const byTeam = new Map<string, PaperSlipLeg[]>();
+    const byLeague = new Map<string, PaperSlipLeg[]>();
     for (const slip of slips) {
       for (const leg of slip.legs) {
-        if (leg.event_id === null) continue;
         if (
           leg.status !== "won" &&
           leg.status !== "lost" &&
@@ -218,20 +301,79 @@ export function PaperSlipsPanel() {
           leg.status !== "void"
         )
           continue;
-        const list = map.get(leg.event_id) ?? [];
-        list.push(leg);
-        map.set(leg.event_id, list);
+        if (leg.event_id !== null) {
+          const list = byEvent.get(leg.event_id) ?? [];
+          list.push(leg);
+          byEvent.set(leg.event_id, list);
+        }
+        for (const name of [leg.home, leg.away]) {
+          const list = byTeam.get(name) ?? [];
+          list.push(leg);
+          byTeam.set(name, list);
+        }
+        const league = byLeague.get(leg.competition) ?? [];
+        league.push(leg);
+        byLeague.set(leg.competition, league);
       }
     }
-    for (const list of map.values()) {
-      list.sort((a, b) =>
-        (b.kickoff ?? "").localeCompare(a.kickoff ?? ""),
-      );
+    for (const list of [...byEvent.values(), ...byTeam.values(), ...byLeague.values()]) {
+      list.sort((a, b) => (b.kickoff ?? "").localeCompare(a.kickoff ?? ""));
     }
-    return map;
+    return { byEvent, byTeam, byLeague };
   })();
   const q = query.trim().toLowerCase();
+  // Weeks that actually have slips, newest first, labeled by week number.
+  const slipWeeks = (() => {
+    const weekNumber = (d: Date) => {
+      const target = new Date(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()));
+      const day = (target.getUTCDay() + 6) % 7;
+      target.setUTCDate(target.getUTCDate() - day + 3);
+      const first = new Date(Date.UTC(target.getUTCFullYear(), 0, 4));
+      return 1 + Math.round(((target.getTime() - first.getTime()) / 86400000 - 3 + ((first.getUTCDay() + 6) % 7)) / 7);
+    };
+    const fmt = (key: string) =>
+      new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "short" }).format(new Date(key + "T00:00:00"));
+    return serverWeeks.map((w) => {
+      const monday = new Date(w.Monday + "T00:00:00");
+      const sunday = new Date(monday);
+      sunday.setDate(sunday.getDate() + 6);
+      return {
+        value: w.Monday,
+        label: `Week ${weekNumber(monday)} · ${fmt(w.Monday)}–${fmt(sunday.toISOString().slice(0, 10))} (${w.Count})`,
+      };
+    });
+  })();
+  const matchesDate = (createdAt: string) => {
+    const at = Date.parse(createdAt);
+    if (Number.isNaN(at)) return false;
+    const d = new Date(at);
+    const day = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+    if (startDate && day < startDate) return false;
+    if (endDate && day > endDate) return false;
+    if (dateMonth && String(d.getMonth() + 1).padStart(2, "0") !== dateMonth) return false;
+    if (dateYear && String(d.getFullYear()) !== dateYear) return false;
+    return true;
+  };
+  // When a date preset is active, the status tiles count that period's
+  // slips; otherwise they keep the whole-table counts from the server.
+  const dateScopedSummary = (() => {
+    if (datePreset === "all" && !dateMonth && !dateYear) return summary;
+    const counts: Record<PaperSlipStatus, number> = {
+      pending: 0,
+      needs_data: 0,
+      won: 0,
+      lost: 0,
+      push: 0,
+      void: 0,
+    };
+    for (const slip of slips) {
+      if (!matchesDate(slip.created_at)) continue;
+      counts[slip.status] = (counts[slip.status] ?? 0) + 1;
+    }
+    return counts;
+  })();
   const filteredSlips = slips.filter((slip) => {
+    if (!matchesDate(slip.created_at)) return false;
     if (statusFilter && slip.status !== statusFilter) return false;
     if (!q) return true;
     if (String(slip.id).includes(q)) return true;
@@ -271,26 +413,108 @@ export function PaperSlipsPanel() {
         </button>
       </div>
 
+      <div className="mt-4">
+        <FilterPanel
+          preset={datePreset}
+          onPreset={applyPreset}
+          month={dateMonth}
+          onMonth={setDateMonth}
+          year={dateYear}
+          onYear={setDateYear}
+          startDate={startDate}
+          onStartDate={setStartDate}
+          endDate={endDate}
+          onEndDate={setEndDate}
+          weeks={slipWeeks}
+          weekValue={weekValue}
+          onWeekChange={(value) => {
+            setWeekValue(value);
+            if (!value) {
+              applyPreset("week");
+              return;
+            }
+            const monday = new Date(value + "T00:00:00");
+            const sunday = new Date(monday);
+            sunday.setDate(sunday.getDate() + 6);
+            const key = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+            setStartDate(key(monday));
+            setEndDate(key(sunday));
+          }}
+          rows="all"
+          query={query}
+          onQuery={setQuery}
+          searchPlaceholder="Search team, side, provider, slip…"
+          onExport={() =>
+            downloadCsv(
+              "paper-slips.csv",
+              [
+                "slip_id,leg,home,away,competition,side,line,odds,status,final_total,created_at",
+                ...filteredSlips.flatMap((slip) =>
+                  slip.legs.map((leg) =>
+                    [
+                      slip.id,
+                      leg.leg_number,
+                      JSON.stringify(leg.home),
+                      JSON.stringify(leg.away),
+                      JSON.stringify(leg.competition),
+                      leg.side,
+                      leg.line,
+                      leg.odds,
+                      leg.status,
+                      leg.final_total ?? "",
+                      slip.created_at,
+                    ].join(","),
+                  ),
+                ),
+              ],
+            )
+          }
+          onReset={() => {
+            setStatusFilter(null);
+            setQuery("");
+            setDatePreset("all");
+            setDateMonth("");
+            setDateYear("");
+            setStartDate("");
+            setEndDate("");
+          }}
+        />
+      </div>
+
       {notice ? (
         <p className="mt-3 rounded-lg border border-line bg-ink-900/60 px-3 py-2 font-mono text-[10px] text-mist-300">
           {notice}
         </p>
       ) : null}
 
-      <div className="mt-4 flex flex-wrap items-center gap-2">
-        <input
-          type="search"
-          value={query}
-          onChange={(event) => setQuery(event.target.value)}
-          placeholder="Search team, side, provider, slip…"
-          className="min-w-[200px] flex-1 rounded-xl border border-line bg-ink-900 px-3 py-2 text-[12px] text-mist-100 placeholder:text-mist-500"
-        />
-        <span className="font-mono text-[10px] tracking-widest text-mist-500 uppercase">
-          {filteredSlips.length} of {slips.length}
-        </span>
-      </div>
+      <p className="mt-3 font-mono text-[10px] tracking-widest text-mist-500 uppercase">
+        {filteredSlips.length} of {totalSlips}
+      </p>
 
-      <div className="mt-4 grid grid-cols-3 gap-2 sm:grid-cols-6">
+      <div className="mt-4 grid grid-cols-3 gap-2 sm:grid-cols-7">
+        <button
+          type="button"
+          onClick={() => setStatusFilter(null)}
+          aria-pressed={statusFilter === null}
+          title="Show all slips"
+          className={`rounded-xl border px-3 py-2.5 text-left transition ${
+            statusFilter === null
+              ? "border-turf-400/60 bg-turf-500/10"
+              : "border-line bg-ink-900/50 hover:border-turf-400/40"
+          }`}
+        >
+          <span className="flex items-center justify-between gap-2 font-mono text-[9px] tracking-widest text-mist-500 uppercase">
+            All
+            <FontAwesomeIcon
+              icon={faLayerGroup}
+              className={`size-4 ${statusFilter === null ? "text-turf-300" : "text-mist-400"}`}
+              aria-hidden="true"
+            />
+          </span>
+          <span className={`mt-0.5 block font-mono text-lg tabular-nums ${statusFilter === null ? "text-turf-100" : "text-mist-200"}`}>
+            {Object.values(dateScopedSummary).reduce((a, b) => a + b, 0)}
+          </span>
+        </button>
         {(
           [
             "pending",
@@ -322,14 +546,14 @@ export function PaperSlipsPanel() {
               />
             </span>
             <span className={`mt-0.5 block font-mono text-lg tabular-nums ${statusFilter === key ? "text-turf-100" : STATUS_TONE[key]}`}>
-              {summary[key]}
+              {dateScopedSummary[key]}
             </span>
           </button>
         ))}
       </div>
 
       <p className="mt-3 font-mono text-[10px] text-mist-400">
-        {summary.won}W · {summary.lost}L slips · flat {formatMoney(stake)} reading aid
+        {dateScopedSummary.won}W · {dateScopedSummary.lost}L slips · flat {formatMoney(stake)} reading aid
       </p>
 
       {statusFilter === "needs_data" ? (
@@ -393,18 +617,74 @@ export function PaperSlipsPanel() {
               }}
             />
           ))}
-          {visible < filteredSlips.length ? (
-            <button
-              type="button"
-              onClick={() => setVisible((value) => value + 10)}
-              className="mt-2 w-full rounded-xl border border-line-strong px-3 py-2 text-xs text-mist-200 transition hover:bg-raised"
-            >
-              Show {Math.min(10, filteredSlips.length - visible)} more
-              <span className="ml-2 text-mist-500">
-                {filteredSlips.length - visible} left
-              </span>
-            </button>
-          ) : null}
+          {(() => {
+            const serverTotal = statusFilter ? summary[statusFilter] : totalSlips;
+            const unrevealed = filteredSlips.length - visible;
+            const unfetched = serverTotal - slips.length;
+            if (unrevealed <= 0 && unfetched <= 0) return null;
+            return (
+              <button
+                type="button"
+                disabled={loadingMore}
+                onClick={async () => {
+                  if (unrevealed > 0) {
+                    setVisible((value) => value + 10);
+                    return;
+                  }
+                  setLoadingMore(true);
+                  try {
+                    const next = await getPaperSlips(100, statusFilter ?? undefined, slips.length);
+                    setAppended((current) => [...current, ...next.slips]);
+                    setVisible((value) => value + 10);
+                  } catch {
+                    setNotice("Could not load more slips.");
+                  } finally {
+                    setLoadingMore(false);
+                  }
+                }}
+                className="mt-2 w-full rounded-xl border border-line-strong px-3 py-2 text-xs text-mist-200 transition hover:bg-raised disabled:opacity-50"
+              >
+                {loadingMore
+                  ? "Loading more..."
+                  : `Show ${Math.min(10, Math.max(unrevealed, Math.min(unfetched, 10)))} more`}
+                <span className="ml-2 text-mist-500">
+                  {unrevealed + unfetched} left
+                </span>
+              </button>
+            );
+          })()}
+          {(() => {
+            const serverTotal = statusFilter ? summary[statusFilter] : totalSlips;
+            if (slips.length >= serverTotal) return null;
+            return (
+              <button
+                type="button"
+                disabled={loadingMore}
+                onClick={async () => {
+                  setLoadingMore(true);
+                  try {
+                    let loaded = slips.length;
+                    const all: PaperSlip[] = [];
+                    while (loaded < serverTotal) {
+                      const next = await getPaperSlips(500, statusFilter ?? undefined, loaded);
+                      if (next.slips.length === 0) break;
+                      all.push(...next.slips);
+                      loaded += next.slips.length;
+                    }
+                    setAppended((current) => [...current, ...all]);
+                    setVisible(Number.MAX_SAFE_INTEGER);
+                  } catch {
+                    setNotice("Could not load all slips.");
+                  } finally {
+                    setLoadingMore(false);
+                  }
+                }}
+                className="mt-2 w-full rounded-xl border border-turf-400/40 px-3 py-2 text-xs text-turf-200 transition hover:bg-turf-500/10 disabled:opacity-50"
+              >
+                {loadingMore ? "Loading all..." : `Load all ${serverTotal} slips`}
+              </button>
+            );
+          })()}
         </div>
       )}
       {preview ? (
@@ -699,7 +979,11 @@ function SlipCard({
 }: {
   slip: PaperSlip;
   liveMatches: LiveCornerMatch[];
-  legHistory: Map<number, PaperSlipLeg[]>;
+  legHistory: {
+    byEvent: Map<number, PaperSlipLeg[]>;
+    byTeam: Map<string, PaperSlipLeg[]>;
+    byLeague: Map<string, PaperSlipLeg[]>;
+  };
   stake: number;
   removing: boolean;
   onRemove: () => void;
@@ -894,9 +1178,14 @@ function SlipCard({
               <span>{legSettlementSummary(leg)}</span>
               <span className="inline-flex shrink-0 items-center">
                 {(() => {
-                  const history = (leg.event_id !== null
-                    ? (legHistory.get(leg.event_id) ?? [])
-                    : []
+                  const history = (
+                    (leg.event_id !== null ? (legHistory.byEvent.get(leg.event_id) ?? []) : [])
+                      .length > 1
+                      ? legHistory.byEvent.get(leg.event_id!) ?? []
+                      : legHistory.byTeam.get(leg.home) ??
+                        legHistory.byTeam.get(leg.away) ??
+                        legHistory.byLeague.get(leg.competition) ??
+                        []
                   ).filter((h) => h.id !== leg.id);
                   if (history.length === 0) return null;
                   const fmt = (h: PaperSlipLeg) => {

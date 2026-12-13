@@ -17,6 +17,7 @@ import (
 
 	"github.com/oyins/oddsvault/backend/internal/config"
 	"github.com/oyins/oddsvault/backend/internal/database"
+	"github.com/oyins/oddsvault/backend/internal/leaguequality"
 	"github.com/oyins/oddsvault/backend/internal/logging"
 	"github.com/oyins/oddsvault/backend/internal/settlement"
 	"github.com/oyins/oddsvault/backend/internal/store"
@@ -76,7 +77,16 @@ func runOnce() error {
 	}
 	// Fill period and full-time outcomes for finished fixtures that have a
 	// cached terminal payload, whether or not a pick exists on them.
-	_, err = importer.SyncCornerOutcomes(ctx)
+	if _, err := importer.SyncCornerOutcomes(ctx); err != nil {
+		return err
+	}
+	if _, err := importer.ShadowV2Scan(ctx); err != nil {
+		return err
+	}
+	if _, err := importer.SettleShadowPicks(ctx); err != nil {
+		return err
+	}
+	_, err = leaguequality.Compute(ctx, pool)
 	return err
 }
 
@@ -133,6 +143,39 @@ func buildJobs(_ context.Context, pool *pgxpool.Pool, log *slog.Logger, _ config
 			Every: 15 * time.Minute,
 			Run: func(ctx context.Context) error {
 				_, err := importer.SyncCornerOutcomes(ctx)
+				return err
+			},
+		},
+		{
+			// V2 shadow strategy: frozen rule (under, form sample 10-14),
+			// paper-only, one shadow per fixture line.
+			Name:  "shadow_v2_scan",
+			Every: 5 * time.Minute,
+			Run: func(ctx context.Context) error {
+				inserted, err := importer.ShadowV2Scan(ctx)
+				if err != nil {
+					return err
+				}
+				if inserted > 0 {
+					log.Info("shadow v2 picks created", slog.Int("picks", inserted))
+				}
+				return nil
+			},
+		},
+		{
+			Name:  "settle_shadow_picks",
+			Every: 5 * time.Minute,
+			Run: func(ctx context.Context) error {
+				_, err := importer.SettleShadowPicks(ctx)
+				return err
+			},
+		},
+		{
+			// League data-quality profiles refresh hourly (versioned rows).
+			Name:  "league_quality_compute",
+			Every: time.Hour,
+			Run: func(ctx context.Context) error {
+				_, err := leaguequality.Compute(ctx, pool)
 				return err
 			},
 		},

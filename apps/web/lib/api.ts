@@ -1637,8 +1637,11 @@ export type PaperSlipStatus =
 
 export type PaperSlipLeg = {
   id: number;
+  slip_id?: number;
   leg_number: number;
   event_id: number | null;
+  home_team_id?: number;
+  away_team_id?: number;
   competition: string;
   home: string;
   away: string;
@@ -1703,10 +1706,50 @@ export async function createPaperSlip(
   return (await res.json()) as PaperSlip;
 }
 
-export async function getPaperSlips(limit = 200, status?: string): Promise<PaperSlips> {
+export async function getPaperSlips(
+  limit = 200,
+  status?: string,
+  offset = 0,
+  from?: string,
+  to?: string,
+): Promise<PaperSlips> {
   const qs = new URLSearchParams({ limit: String(limit) });
   if (status) qs.set("status", status);
+  if (offset > 0) qs.set("offset", String(offset));
+  if (from) qs.set("from", from);
+  if (to) qs.set("to", to);
   return getJSON<PaperSlips>(`/api/v1/paper-slips?${qs.toString()}`);
+}
+
+export async function getPaperLegsPage(
+  limit = 200,
+  status?: string,
+  offset = 0,
+): Promise<{ legs: PaperSlipLeg[]; total: number }> {
+  const qs = new URLSearchParams({ limit: String(limit) });
+  if (status) qs.set("status", status);
+  if (offset > 0) qs.set("offset", String(offset));
+  const body = await getJSON<{ legs: PaperSlipLeg[]; total?: number }>(
+    `/api/v1/paper-slips/legs?${qs.toString()}`,
+  );
+  return { legs: body.legs ?? [], total: body.total ?? body.legs?.length ?? 0 };
+}
+
+export async function getPaperLegs(
+  limit = 200,
+  status?: string,
+  offset = 0,
+): Promise<PaperSlipLeg[]> {
+  return (await getPaperLegsPage(limit, status, offset)).legs;
+}
+
+export type SlipWeek = { Monday: string; Count: number };
+
+export async function getPaperSlipWeeks(): Promise<SlipWeek[]> {
+  const body = await getJSON<{ weeks: Array<{ Monday: string; Count: number }> }>(
+    "/api/v1/paper-slips/weeks",
+  );
+  return body.weeks ?? [];
 }
 
 // Only an unsettled slip can be removed; a settled one keeps its audit trail.

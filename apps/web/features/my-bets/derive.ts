@@ -60,7 +60,7 @@ export function formatDayShort(day: string | null): string {
 
 /* ------------------------------------------------------------------ filters */
 
-export type RangeKey = "all" | "7d" | "30d" | "month";
+export type RangeKey = "all" | "today" | "7d" | "30d" | "month" | "lastmonth";
 export type StatusKey = "all" | "won" | "lost" | "pending";
 export type TypeKey = "all" | "accumulator" | "single";
 export type SortKey = "date" | "stake" | "profit" | "odds";
@@ -68,6 +68,10 @@ export type PlayedByKey = "all" | "emife" | "oyins" | "agent";
 
 export type Filters = {
   range: RangeKey;
+  month: string;
+  year: string;
+  startDate: string;
+  endDate: string;
   bookmaker: string;
   competition: string;
   status: StatusKey;
@@ -79,6 +83,10 @@ export type Filters = {
 
 export const DEFAULT_FILTERS: Filters = {
   range: "all",
+  month: "",
+  year: "",
+  startDate: "",
+  endDate: "",
   bookmaker: "",
   competition: "",
   status: "all",
@@ -90,16 +98,43 @@ export const DEFAULT_FILTERS: Filters = {
 
 export const RANGE_LABELS: Record<RangeKey, string> = {
   all: "All time",
+  today: "Today",
   "7d": "Last 7 days",
   "30d": "Last 30 days",
   month: "This month",
+  lastmonth: "Last month",
 };
+
+export const MONTHS = [
+  "January",
+  "February",
+  "March",
+  "April",
+  "May",
+  "June",
+  "July",
+  "August",
+  "September",
+  "October",
+  "November",
+  "December",
+];
 
 function inRange(day: string | null, range: RangeKey, today: string): boolean {
   if (range === "all") return true;
   if (!day) return false;
+  if (range === "today") return day === today;
   if (range === "7d") return day >= shiftDay(today, -6);
   if (range === "30d") return day >= shiftDay(today, -29);
+  if (range === "lastmonth") {
+    const year = Number(today.slice(0, 4));
+    const month = Number(today.slice(5, 7));
+    const prev =
+      month === 1
+        ? `${year - 1}-12`
+        : `${year}-${String(month - 1).padStart(2, "0")}`;
+    return day.slice(0, 7) === prev;
+  }
   return day.slice(0, 7) === today.slice(0, 7);
 }
 
@@ -150,6 +185,18 @@ export function filterBets(
       return false;
     }
     if (!inRange(lagosDay(bet.placed_at), filters.range, today)) return false;
+    if (filters.month || filters.year) {
+      const day = lagosDay(bet.placed_at);
+      if (!day) return false;
+      if (filters.month && day.slice(5, 7) !== filters.month) return false;
+      if (filters.year && day.slice(0, 4) !== filters.year) return false;
+    }
+    if (filters.startDate || filters.endDate) {
+      const day = lagosDay(bet.placed_at);
+      if (!day) return false;
+      if (filters.startDate && day < filters.startDate) return false;
+      if (filters.endDate && day > filters.endDate) return false;
+    }
     if (!matchesQuery(bet, filters.query)) return false;
     return true;
   });

@@ -27,8 +27,11 @@ type paperSlipRequest struct {
 
 type paperSlipLegResponse struct {
 	ID                   int64    `json:"id"`
+	SlipID               int64    `json:"slip_id"`
 	LegNumber            int      `json:"leg_number"`
 	EventID              *int64   `json:"event_id"`
+	HomeTeamID           int64    `json:"home_team_id"`
+	AwayTeamID           int64    `json:"away_team_id"`
 	Competition          string   `json:"competition"`
 	Home                 string   `json:"home"`
 	Away                 string   `json:"away"`
@@ -91,8 +94,11 @@ func toPaperSlipResponse(s store.PaperSlip) paperSlipResponse {
 	for _, l := range s.Legs {
 		row := paperSlipLegResponse{
 			ID:                   l.ID,
+			SlipID:               l.SlipID,
 			LegNumber:            l.LegNumber,
 			EventID:              l.EventID,
+			HomeTeamID:           l.HomeTeamID,
+			AwayTeamID:           l.AwayTeamID,
 			Competition:          l.Competition,
 			Home:                 l.Home,
 			Away:                 l.Away,
@@ -158,6 +164,114 @@ func (s *Server) handlePaperSlips(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// handleAllLegs lists every slip leg flattened as single games, newest
+// first — the data behind the paper picks "all games" view.
+func (s *Server) handleAllLegs(w http.ResponseWriter, r *http.Request) {
+	if s.pool == nil {
+		writeError(w, r, http.StatusServiceUnavailable, "not_ready", "database is not configured")
+		return
+	}
+	limit := 200
+	if raw := r.URL.Query().Get("limit"); raw != "" {
+		if parsed, err := strconv.Atoi(raw); err == nil {
+			limit = parsed
+		}
+	}
+	offset := 0
+	if raw := r.URL.Query().Get("offset"); raw != "" {
+		if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 {
+			offset = parsed
+		}
+	}
+	status := ""
+	switch r.URL.Query().Get("status") {
+	case "pending", "needs_data", "won", "lost", "push", "void":
+		status = r.URL.Query().Get("status")
+	}
+	importer := store.NewImporter(s.pool, s.log)
+	legs, err := importer.ListAllLegs(r.Context(), limit, offset, status)
+	if err != nil {
+		s.log.ErrorContext(r.Context(), "list all legs", "error", err.Error())
+		writeError(w, r, http.StatusInternalServerError, "query_failed", "could not read legs")
+		return
+	}
+	items := make([]paperSlipLegResponse, 0, len(legs))
+	for _, l := range legs {
+		row := paperSlipLegResponse{
+			ID:                   l.ID,
+			SlipID:               l.SlipID,
+			LegNumber:            l.LegNumber,
+			EventID:              l.EventID,
+			HomeTeamID:           l.HomeTeamID,
+			AwayTeamID:           l.AwayTeamID,
+			Competition:          l.Competition,
+			Home:                 l.Home,
+			Away:                 l.Away,
+			EventStatus:          l.EventStatus,
+			HomeScore:            l.HomeScore,
+			AwayScore:            l.AwayScore,
+			Side:                 l.Side,
+			Line:                 l.Line,
+			Odds:                 l.Odds,
+			Provider:             l.Provider,
+			ProviderSlug:         l.ProviderSlug,
+			Minute:               l.Minute,
+			TotalCorners:         l.TotalCorners,
+			FormSample:           l.FormSample,
+			PriorSource:          l.PriorSource,
+			Status:               l.Status,
+			FinalTotal:           l.FinalTotal,
+			SettlementReasonCode: l.SettlementReasonCode,
+			SettlementDetail:     l.SettlementDetail,
+		}
+		if l.EventID != nil {
+			homeCrest := crestPath(l.HomeTeamID)
+			awayCrest := crestPath(l.AwayTeamID)
+			row.HomeCrestURL = &homeCrest
+			row.AwayCrestURL = &awayCrest
+		}
+		if l.PriceCapturedAt != nil {
+			v := l.PriceCapturedAt.UTC().Format(time.RFC3339Nano)
+			row.PriceCapturedAt = &v
+		}
+		if l.Kickoff != nil {
+			v := l.Kickoff.UTC().Format(time.RFC3339Nano)
+			row.Kickoff = &v
+		}
+		if l.SelectedModelProbability != nil {
+			v := *l.SelectedModelProbability
+			row.ModelProbability = &v
+		} else if l.Side == "over" && l.ModelOver != nil {
+			row.ModelProbability = l.ModelOver
+		} else if l.Side == "under" && l.ModelUnder != nil {
+			row.ModelProbability = l.ModelUnder
+		}
+		items = append(items, row)
+	}
+	total, err := importer.CountAllLegs(r.Context(), status)
+	if err != nil {
+		s.log.ErrorContext(r.Context(), "count all legs", "error", err.Error())
+		writeError(w, r, http.StatusInternalServerError, "query_failed", "could not read legs")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"legs": items, "total": total})
+}
+
+func (s *Server) handlePaperSlipWeeks(w http.ResponseWriter, r *http.Request) {
+	if s.pool == nil {
+		writeError(w, r, http.StatusServiceUnavailable, "not_ready", "database is not configured")
+		return
+	}
+	importer := store.NewImporter(s.pool, s.log)
+	weeks, err := importer.SlipWeeks(r.Context())
+	if err != nil {
+		s.log.ErrorContext(r.Context(), "list slip weeks", "error", err.Error())
+		writeError(w, r, http.StatusInternalServerError, "query_failed", "could not read slip weeks")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"weeks": weeks})
+}
+
 func (s *Server) listPaperSlips(w http.ResponseWriter, r *http.Request) {
 	limit := 200
 	if raw := r.URL.Query().Get("limit"); raw != "" {
@@ -171,7 +285,27 @@ func (s *Server) listPaperSlips(w http.ResponseWriter, r *http.Request) {
 		status = r.URL.Query().Get("status")
 	}
 	importer := store.NewImporter(s.pool, s.log)
-	slips, err := importer.ListPaperSlips(r.Context(), limit, status)
+	offset := 0
+	if raw := r.URL.Query().Get("offset"); raw != "" {
+		if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 {
+			offset = parsed
+		}
+	}
+	var fromTime, toTime *time.Time
+	parseDay := func(raw string) *time.Time {
+		if raw == "" {
+			return nil
+		}
+		for _, layout := range []string{"2006-01-02", time.RFC3339} {
+			if parsed, err := time.Parse(layout, raw); err == nil {
+				return &parsed
+			}
+		}
+		return nil
+	}
+	fromTime = parseDay(r.URL.Query().Get("from"))
+	toTime = parseDay(r.URL.Query().Get("to"))
+	slips, err := importer.ListPaperSlips(r.Context(), limit, offset, status, fromTime, toTime)
 	if err != nil {
 		s.log.ErrorContext(r.Context(), "list paper slips", "error", err.Error())
 		writeError(w, r, http.StatusInternalServerError, "query_failed", "could not read paper slips")

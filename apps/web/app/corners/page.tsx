@@ -36,6 +36,9 @@ import {
   faTrashCan,
   faTriangleExclamation,
   faUser,
+  faCalendarDay,
+  faFileCsv,
+  faFilterCircleXmark,
   type IconDefinition,
 } from "@fortawesome/free-solid-svg-icons";
 import { FontAwesomeIcon } from "@fortawesome/react-fontawesome";
@@ -368,16 +371,21 @@ function CornersView() {
   const [onlyFollowed, setOnlyFollowed] = useState(
     () => searchParams.get("followed") === "1",
   );
-  // A followed match that has finished stays on the board while Following is
-  // on. When it is off, the list stays live-only so finished games do not
-  // clutter the priced board.
+  // The board is live-only: a followed match that has finished leaves the
+  // board (and the Following view) once it is no longer live.
   const boardMatches = matches.filter(
-    (match) =>
-      match.event_status !== "finished" ||
-      (onlyFollowed && favorites.isFollowed(match.event_id)),
+    (match) => match.event_status !== "finished",
   );
-  const liveFollowed = boardMatches.filter((match) =>
-    favorites.isFollowed(match.event_id),
+  // Only still-live followed games count here: a followed match that has
+  // finished drops out of the Following count (and the board view) once it
+  // is no longer live.
+  const boardCompetitions = useMemo(
+    () => [...new Set(boardMatches.map((match) => match.competition))].sort(),
+    [matches],
+  );
+  const liveFollowed = boardMatches.filter(
+    (match) =>
+      match.event_status !== "finished" && favorites.isFollowed(match.event_id),
   ).length;
   const [onlyRecorded, setOnlyRecorded] = useState(
     () => searchParams.get("recorded") === "1",
@@ -406,6 +414,19 @@ function CornersView() {
     const side = searchParams.get("side");
     return side === "over" || side === "under" ? side : "none";
   });
+  // Kickoff month/year/rows filters, styled like the payroll filter bar:
+  // preset pills on top, then Month / Year / Rows selects.
+  const [todayOnly, setTodayOnly] = useState(
+    () => searchParams.get("today") === "1",
+  );
+  const [competitionFilter, setCompetitionFilter] = useState(
+    () => searchParams.get("competition") ?? "",
+  );
+  const [competitionQuery, setCompetitionQuery] = useState("");
+  const [competitionOpen, setCompetitionOpen] = useState(false);
+  const [rowsFilter, setRowsFilter] = useState(
+    () => searchParams.get("rows") ?? "all",
+  );
   const needle = search.trim().toLowerCase();
   const searched = needle
     ? boardMatches.filter((match) =>
@@ -438,6 +459,23 @@ function CornersView() {
       hasAvailableOdds(match) && (match.paper_picks?.length ?? 0) > 0,
   ).length;
   const visible = searched
+    .filter((match) => {
+      if (!todayOnly && !competitionFilter) return true;
+      const at = Date.parse(match.kickoff);
+      if (Number.isNaN(at)) return false;
+      const d = new Date(at);
+      if (todayOnly) {
+        const now = new Date();
+        if (
+          d.getFullYear() !== now.getFullYear() ||
+          d.getMonth() !== now.getMonth() ||
+          d.getDate() !== now.getDate()
+        )
+          return false;
+      }
+      if (competitionFilter && match.competition !== competitionFilter) return false;
+      return true;
+    })
     .filter((match) => !onlyFollowed || favorites.isFollowed(match.event_id))
     .filter(
       (match) => !onlyRecorded || (match.paper_picks?.length ?? 0) > 0,
@@ -462,6 +500,10 @@ function CornersView() {
         (a, b) => Date.parse(b.kickoff) - Date.parse(a.kickoff),
       )
     : visible;
+  const capped =
+    rowsFilter === "all"
+      ? ordered
+      : ordered.slice(0, Number(rowsFilter));
 
   const [editingId, setEditingId] = useState<number | null>(null);
   const [draft, setDraft] = useState("10");
@@ -489,18 +531,18 @@ function CornersView() {
 
   const orderedVisible = useMemo(() => {
     if (recordingId === null) {
-      orderRef.current = ordered.map((match) => match.event_id);
-      return ordered;
+      orderRef.current = capped.map((match) => match.event_id);
+      return capped;
     }
-    const byId = new Map(ordered.map((match) => [match.event_id, match]));
+    const byId = new Map(capped.map((match) => [match.event_id, match]));
     const kept = orderRef.current
       .map((id) => byId.get(id))
       .filter((match): match is LiveCornerMatch => Boolean(match));
     const keptIds = new Set(kept.map((match) => match.event_id));
-    const out = [...kept, ...ordered.filter((match) => !keptIds.has(match.event_id))];
+    const out = [...kept, ...capped.filter((match) => !keptIds.has(match.event_id))];
     orderRef.current = out.map((match) => match.event_id);
     return out;
-  }, [ordered, recordingId]);
+  }, [capped, recordingId]);
 
   // Compensate for layout shifts above the card being recorded, so a refresh
   // that removes or resizes other cards does not move it off screen.
@@ -581,6 +623,9 @@ function CornersView() {
     if (!onlyPriced) params.set("priced", "0");
     if (onlySide !== "none") params.set("side", onlySide);
     if (onlyFollowed) params.set("followed", "1");
+    if (todayOnly) params.set("today", "1");
+    if (competitionFilter) params.set("competition", competitionFilter);
+    if (rowsFilter !== "all") params.set("rows", rowsFilter);
     const next = params.toString();
     // history.replaceState keeps the address shareable without a Next
     // navigation: a router.replace on a query-only change scrolls the board
@@ -595,6 +640,9 @@ function CornersView() {
     onlyPriced,
     onlySide,
     onlyFollowed,
+    todayOnly,
+    competitionFilter,
+    rowsFilter,
     pathname,
   ]);
 
@@ -647,6 +695,24 @@ function CornersView() {
     return () => clearTimeout(timer);
   }, [pickNotice]);
 
+  // Reset restores the board's true defaults (priced view on, no date
+  // filters, default sort), which the URL effect then writes as a clean
+  // http://localhost:3000/corners/ address.
+  function resetFilters() {
+    setTodayOnly(false);
+    setCompetitionFilter("");
+    setOnlyPriced(true);
+    setOnlyRecorded(false);
+    setOnlyPlayed(false);
+    setOnlyFollowed(false);
+    setOnlySide("none");
+    setRowsFilter("all");
+    setSearch("");
+    setSort("remaining");
+    setThen("");
+  }
+
+
   function openEditor(match: LiveCornerMatch) {
     const current = match.total_corners ?? 0;
     const existing = alerts.watches.find(
@@ -678,6 +744,216 @@ function CornersView() {
               on priced games you have not recorded yet; a recorded pick moves to
               the Recorded view.
             </p>
+          </div>
+        </div>
+
+        <div className="mt-3 flex flex-wrap items-center gap-3">
+          <p className="font-mono text-[10px] tracking-widest text-mist-500 uppercase">
+            {data?.generated_at ? formatAge(data.generated_at) : "not loaded"} ·{" "}
+            {visible.length !== boardMatches.length
+              ? `${visible.length} of ${boardMatches.length} matches`
+              : `${boardMatches.length} live ${boardMatches.length === 1 ? "match" : "matches"}`}
+          </p>
+          <span className="font-mono text-[10px] text-mist-500">
+            {alerts.watches.length} watched · use the bell on a match to add one
+          </span>
+          {recommendationNotifications !== "granted" ? (
+            <button
+              type="button"
+              onClick={() => void enableRecommendationNotifications()}
+              disabled={recommendationNotifications === "loading" || recommendationNotifications === "unsupported" || recommendationNotifications === "denied"}
+              title={recommendationNotifications === "unsupported" ? "This browser does not support notifications" : recommendationNotifications === "denied" ? "Allow notifications for OddsVault in your browser settings" : "Notify when a qualifying 2-game recommendation is available"}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-turf-400/30 px-2.5 py-1 font-mono text-[10px] tracking-widest text-turf-300 uppercase disabled:opacity-50"
+            >
+              <FontAwesomeIcon icon={faBell} className="size-2.5" />
+              {recommendationNotifications === "denied" ? "allow notifications in browser" : recommendationNotifications === "unsupported" ? "notifications unavailable" : "notify me about recommendations"}
+            </button>
+          ) : null}
+        </div>
+
+        <div className="mt-3 rounded-xl border border-line bg-ink-900/60 p-3">
+          <div className="flex flex-wrap items-center gap-2">
+            {(
+              [
+                {
+                  key: "today",
+                  label: "Live",
+                  icon: faCalendarDay,
+                  active: todayOnly,
+                  hint: "Show only matches kicking off today",
+                  onToggle: () => setTodayOnly((value) => !value),
+                },
+
+              ] as const
+            ).map((pill) => (
+              <button
+                key={pill.key}
+                type="button"
+                onClick={pill.onToggle}
+                aria-pressed={pill.active}
+                title={pill.hint}
+                className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition ${
+                  pill.active
+                    ? "border-turf-400/60 bg-turf-500 text-ink-950"
+                    : "border-line text-mist-200 hover:border-turf-400/40"
+                }`}
+              >
+                <FontAwesomeIcon icon={pill.icon} className="size-3" />
+                {pill.label}
+              </button>
+            ))}
+            <span className="ml-auto flex gap-2">
+
+              <button
+                type="button"
+                onClick={() => resetFilters()}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-loss-500 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-loss-400"
+              >
+                <FontAwesomeIcon icon={faFilterCircleXmark} className="size-3" />
+                Reset filters
+              </button>
+            </span>
+          </div>
+          <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-7">
+            <FilterCard
+              label="All"
+              value={boardMatches.length}
+              icon={faLayerGroup}
+              active={!onlyPriced && !onlyRecorded && !onlyPlayed && !onlyFollowed && onlySide === "none" && !todayOnly}
+              hint="Show every live match"
+              onToggle={() => {
+                setOnlyPriced(false);
+                setOnlyRecorded(false);
+                setOnlyPlayed(false);
+                setOnlyFollowed(false);
+                setOnlySide("none");
+                setTodayOnly(false);
+              }}
+            />
+            <FilterCard
+              label="Priced"
+              value={pricedCount}
+              icon={faCoins}
+              active={onlyPriced}
+              hint={onlyPriced ? "Show every live match again" : "Show only priced matches you have not recorded yet"}
+              onToggle={() => {
+                const next = !onlyPriced;
+                if (next && onlyRecorded) setOnlyRecorded(false);
+                setOnlyPriced(next);
+              }}
+            />
+            <FilterCard
+              label="Recorded"
+              value={recordedCount}
+              icon={faFilePen}
+              active={onlyRecorded}
+              hint={onlyRecorded ? "Show every live match again" : "Show only matches with a recorded paper pick"}
+              onToggle={() => {
+                const next = !onlyRecorded;
+                if (next && onlyPriced) setOnlyPriced(false);
+                setOnlyRecorded(next);
+              }}
+            />
+            <FilterCard
+              label="Over lines"
+              value={overLineCount}
+              icon={faFlag}
+              active={onlySide === "over"}
+              hint="Show only matches where the range clears an over line"
+              onToggle={() => setOnlySide((value) => (value === "over" ? "none" : "over"))}
+            />
+            <FilterCard
+              label="Under lines"
+              value={underLineCount}
+              icon={faBullseye}
+              active={onlySide === "under"}
+              hint="Show only matches where the range clears an under line"
+              onToggle={() => setOnlySide((value) => (value === "under" ? "none" : "under"))}
+            />
+            <FilterCard
+              label="Played"
+              value={playedCount}
+              icon={faClockRotateLeft}
+              active={onlyPlayed}
+              hint="Show only matches where your journal has a corner leg on this league or either team"
+              onToggle={() => setOnlyPlayed((value) => !value)}
+            />
+            <FilterCard
+              label="Following"
+              value={liveFollowed}
+              icon={faStar}
+              active={onlyFollowed}
+              hint={onlyFollowed ? "Show every live match again" : "Show only the matches you follow"}
+              onToggle={() => setOnlyFollowed((value) => !value)}
+            />
+          </div>
+          <div className="mt-3 flex flex-wrap items-end gap-2">
+            <div className="relative flex flex-col gap-1">
+              <span className="font-mono text-[10px] tracking-widest text-mist-500 uppercase">Competition</span>
+              <input
+                value={competitionQuery}
+                onChange={(event) => {
+                  setCompetitionQuery(event.target.value);
+                  setCompetitionOpen(true);
+                }}
+                onFocus={() => setCompetitionOpen(true)}
+                onBlur={() => setTimeout(() => setCompetitionOpen(false), 150)}
+                placeholder={competitionFilter || "All competitions — type to search"}
+                aria-label="Competition"
+                className="w-[240px] rounded-lg border border-line bg-ink-950 px-2 py-1.5 text-xs text-mist-100 outline-none placeholder:text-mist-500"
+              />
+              {competitionOpen ? (
+                <ul className="absolute top-full z-30 mt-1 max-h-56 w-[240px] overflow-auto rounded-lg border border-line bg-ink-900 py-1 shadow-xl">
+                  <li>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCompetitionFilter("");
+                        setCompetitionQuery("");
+                        setCompetitionOpen(false);
+                      }}
+                      className="block w-full px-2.5 py-1.5 text-left text-xs text-mist-200 hover:bg-raised"
+                    >
+                      All competitions
+                    </button>
+                  </li>
+                  {boardCompetitions
+                    .filter((name) =>
+                      !competitionQuery ||
+                      name.toLowerCase().includes(competitionQuery.toLowerCase()),
+                    )
+                    .map((name) => (
+                      <li key={name}>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setCompetitionFilter(name);
+                            setCompetitionQuery("");
+                            setCompetitionOpen(false);
+                          }}
+                          className="block w-full truncate px-2.5 py-1.5 text-left text-xs text-mist-200 hover:bg-raised"
+                          title={name}
+                        >
+                          {name}
+                        </button>
+                      </li>
+                    ))}
+                </ul>
+              ) : null}
+            </div>
+            <label className="flex flex-col gap-1">
+              <span className="font-mono text-[10px] tracking-widest text-mist-500 uppercase">Rows</span>
+              <select
+                value={rowsFilter}
+                onChange={(event) => setRowsFilter(event.target.value)}
+                className="rounded-lg border border-line bg-ink-950 px-2 py-1.5 text-xs text-mist-100 outline-none"
+              >
+                <option value="all" className="bg-ink-900">All rows</option>
+                <option value="10" className="bg-ink-900">10 rows</option>
+                <option value="25" className="bg-ink-900">25 rows</option>
+                <option value="50" className="bg-ink-900">50 rows</option>
+              </select>
+            </label>
           </div>
           <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
             <label className="flex items-center gap-2 rounded-xl border border-line bg-ink-900 px-3 py-2">
@@ -757,107 +1033,6 @@ function CornersView() {
               <FontAwesomeIcon icon={faArrowsRotate} className="size-3.5" />
             </button>
           </div>
-        </div>
-
-        <div className="mt-3 flex flex-wrap items-center gap-3">
-          <p className="font-mono text-[10px] tracking-widest text-mist-500 uppercase">
-            {data?.generated_at ? formatAge(data.generated_at) : "not loaded"} ·{" "}
-            {visible.length !== boardMatches.length
-              ? `${visible.length} of ${boardMatches.length} matches`
-              : `${boardMatches.length} live ${boardMatches.length === 1 ? "match" : "matches"}`}
-          </p>
-          <span className="font-mono text-[10px] text-mist-500">
-            {alerts.watches.length} watched · use the bell on a match to add one
-          </span>
-          {recommendationNotifications !== "granted" ? (
-            <button
-              type="button"
-              onClick={() => void enableRecommendationNotifications()}
-              disabled={recommendationNotifications === "loading" || recommendationNotifications === "unsupported" || recommendationNotifications === "denied"}
-              title={recommendationNotifications === "unsupported" ? "This browser does not support notifications" : recommendationNotifications === "denied" ? "Allow notifications for OddsVault in your browser settings" : "Notify when a qualifying 2-game recommendation is available"}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-turf-400/30 px-2.5 py-1 font-mono text-[10px] tracking-widest text-turf-300 uppercase disabled:opacity-50"
-            >
-              <FontAwesomeIcon icon={faBell} className="size-2.5" />
-              {recommendationNotifications === "denied" ? "allow notifications in browser" : recommendationNotifications === "unsupported" ? "notifications unavailable" : "notify me about recommendations"}
-            </button>
-          ) : null}
-        </div>
-
-        <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6">
-          <FilterCard
-            label="Priced"
-            value={pricedCount}
-            icon={faCoins}
-            active={onlyPriced}
-            hint={
-              onlyPriced
-                ? "Show every live match again"
-                : "Show only priced matches you have not recorded yet"
-            }
-            onToggle={() => {
-              const next = !onlyPriced;
-              // Priced and Recorded are complementary: a recorded match leaves
-              // Priced for Recorded, so turning one on releases the other.
-              if (next && onlyRecorded) setOnlyRecorded(false);
-              setOnlyPriced(next);
-            }}
-          />
-          <FilterCard
-            label="Recorded"
-            value={recordedCount}
-            icon={faFilePen}
-            active={onlyRecorded}
-            hint={
-              onlyRecorded
-                ? "Show every live match again"
-                : "Show only matches with a recorded paper pick"
-            }
-            onToggle={() => {
-              const next = !onlyRecorded;
-              if (next && onlyPriced) setOnlyPriced(false);
-              setOnlyRecorded(next);
-            }}
-          />
-          <FilterCard
-            label="Over lines"
-            value={overLineCount}
-            icon={faFlag}
-            active={onlySide === "over"}
-            hint="Show only matches where the range clears an over line"
-            onToggle={() =>
-              setOnlySide((value) => (value === "over" ? "none" : "over"))
-            }
-          />
-          <FilterCard
-            label="Under lines"
-            value={underLineCount}
-            icon={faBullseye}
-            active={onlySide === "under"}
-            hint="Show only matches where the range clears an under line"
-            onToggle={() =>
-              setOnlySide((value) => (value === "under" ? "none" : "under"))
-            }
-          />
-          <FilterCard
-            label="Played"
-            value={playedCount}
-            icon={faClockRotateLeft}
-            active={onlyPlayed}
-            hint="Show only matches where your journal has a corner leg on this league or either team"
-            onToggle={() => setOnlyPlayed((value) => !value)}
-          />
-          <FilterCard
-            label="Following"
-            value={liveFollowed}
-            icon={faStar}
-            active={onlyFollowed}
-            hint={
-              onlyFollowed
-                ? "Show every live match again"
-                : "Show only the matches you follow"
-            }
-            onToggle={() => setOnlyFollowed((value) => !value)}
-          />
         </div>
 
         {error && cachedAt ? (
@@ -2044,8 +2219,6 @@ function PaceBadge({
   );
 }
 
-// FilterCard is the board filter as a stat tile: the label names the filter and
-// the number is how many matches it would leave, so the count explains itself
 // before the click.
 function FilterCard({
   label,

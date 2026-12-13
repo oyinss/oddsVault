@@ -7,6 +7,7 @@ import {
   faArrowsRotate,
   faBullseye,
   faChartLine,
+  faLayerGroup,
   faTrashCan,
   type IconDefinition,
 } from "@fortawesome/free-solid-svg-icons";
@@ -30,15 +31,20 @@ import {
   formatAge,
   formatMoney,
   getPaperPicks,
+  getPaperLegsPage,
+  type PaperSlipLeg,
   setManualFinal,
+  setManualSlipLegFinal,
   type PaperPick,
   type PaperPicks,
 } from "@/lib/api";
 import { useApiData } from "@/lib/use-api";
 
 import { buildPaperTickets, ticketTotals } from "@/features/my-bets/tickets";
+import { FilterPanel, downloadCsv } from "./filter-panel";
+import { useCornerFavorites } from "@/features/corners/use-corner-favorites";
 
-type RangeKey = "today" | "week" | "month" | "all";
+type RangeKey = "today" | "week" | "month" | "all" | "lastmonth" | "custom";
 type StatusKey = "pending" | "needs_data" | "won" | "lost" | "push" | "void";
 type SideCount = { total: number; over: number; under: number };
 
@@ -51,16 +57,69 @@ export function PaperPicksPanel() {
   const router = useRouter();
   const pathname = usePathname();
 
-  // 50 is enough for the week/status views this panel renders; the full
-  // 200-row payload (~530KB) made the tab feel stuck on slow connections.
-  const { data, loading, error, reload, cachedAt, attempts } = useApiData<PaperPicks | null>(
-    "my-bets-paper",
-    () => getPaperPicks(50),
-    { refreshMs: 60000 },
-  );
-
   const [status, setStatus] = useState<"all" | PaperPick["status"]>(
     () => (searchParams.get("pstatus") as PaperPick["status"]) ?? "all",
+  );
+
+  // Source filter: slip legs are flattened into single-game cards alongside
+  // the hand-made picks, so every slip game is readable in this tab.
+  // "all" merges both, "mine" is picks only, "slips" is slip legs only.
+  const [source, setSource] = useState<"all" | "mine" | "slips">(() => {
+    const value = searchParams.get("psource");
+    return value === "mine" || value === "slips" ? value : "all";
+  });
+  const showLegs = source !== "mine";
+  const {
+    data: legsData,
+    reload: reloadLegs,
+    loading: legsLoading,
+  } = useApiData<{ legs: PaperSlipLeg[]; total: number }>(
+    `my-bets-all-games-${source}-${status}`,
+    () =>
+      showLegs
+        ? getPaperLegsPage(500, status === "all" ? undefined : status)
+        : Promise.resolve({ legs: [], total: 0 }),
+    showLegs ? { refreshMs: 60000 } : {},
+  );
+  // Older slip pages, appended on demand (the endpoint caps at 500/request).
+  const [extraLegs, setExtraLegs] = useState<PaperSlipLeg[]>([]);
+  const [loadingMoreLegs, setLoadingMoreLegs] = useState(false);
+  useEffect(() => {
+    setExtraLegs([]);
+  }, [status, source]);
+
+  // "All" must reach every slip game, not just the newest 500: fetch the
+  // remaining pages (500 at a time) until the server-reported total is loaded.
+  async function loadMoreLegs() {
+    if (loadingMoreLegs) return;
+    setLoadingMoreLegs(true);
+    try {
+      let offset = (legsData?.legs.length ?? 0) + extraLegs.length;
+      const total = legsData?.total ?? 0;
+      while (offset < total) {
+        const page = await getPaperLegsPage(
+          500,
+          status === "all" ? undefined : status,
+          offset,
+        );
+        if (page.legs.length === 0) break;
+        setExtraLegs((current) => [...current, ...page.legs]);
+        offset += page.legs.length;
+        if (page.legs.length < 500) break;
+      }
+    } catch {
+      // Keep what is already on screen; the button can be tried again.
+    } finally {
+      setLoadingMoreLegs(false);
+    }
+  }
+
+  // Fetch every pick (207 total): the cards render incrementally, so the
+  // tab still paints fast while the full history is available.
+  const { data, loading, error, reload, cachedAt, attempts } = useApiData<PaperPicks | null>(
+    "my-bets-paper",
+    () => getPaperPicks(500),
+    { refreshMs: 60000 },
   );
   const [book, setBook] = useState(() => searchParams.get("pbook") ?? "");
   const [competition, setCompetition] = useState(
@@ -72,8 +131,52 @@ export function PaperPicksPanel() {
   );
   const [range, setRange] = useState<RangeKey>(() => {
     const value = searchParams.get("pdate");
-    return value === "today" || value === "month" || value === "all" ? value : "week";
+    return value === "today" || value === "month" || value === "all" || value === "lastmonth" ? value : "week";
   });
+  const [dateMonth, setDateMonth] = useState("");
+  const [dateYear, setDateYear] = useState("");
+  const [startDate, setStartDate] = useState("");
+  const [endDate, setEndDate] = useState("");
+  const [weekValue, setWeekValue] = useState("");
+  const [rowsCap, setRowsCap] = useState("all");
+  const applyPickPreset = (next: "all" | "today" | "week" | "month" | "lastmonth" | "custom") => {
+    setDateMonth("");
+    setDateYear("");
+    const now = new Date();
+    const key = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+    if (next === "today") {
+      setRange("today");
+      setStartDate(key(now));
+      setEndDate(key(now));
+    } else if (next === "week") {
+      setRange("week");
+      const monday = new Date(now);
+      monday.setDate(monday.getDate() - ((monday.getDay() + 6) % 7));
+      const sunday = new Date(monday);
+      sunday.setDate(sunday.getDate() + 6);
+      setStartDate(key(monday));
+      setEndDate(key(sunday));
+    } else if (next === "month") {
+      setRange("month");
+      setStartDate("");
+      setEndDate("");
+    } else if (next === "lastmonth") {
+      setRange("lastmonth");
+      setStartDate("");
+      setEndDate("");
+    } else if (next === "all") {
+      setRange("all");
+      setStartDate("");
+      setEndDate("");
+    } else {
+      setRange("custom");
+      setStartDate(key(now));
+      setEndDate(key(now));
+    }
+    setWeek("");
+  };
+  const [onlyFinishedFollowed, setOnlyFinishedFollowed] = useState(false);
+  const favorites = useCornerFavorites([]);
   const [week, setWeek] = useState(() => {
     const value = searchParams.get("pweek");
     if (value && /^\d{4}-\d{2}-\d{2}$/.test(value)) return value;
@@ -84,18 +187,130 @@ export function PaperPicksPanel() {
   const stake = user?.paper_stake && user.paper_stake > 0 ? user.paper_stake : 1000;
 
   const picks = data?.picks ?? [];
+  // Every fetched slip leg (first page plus any older pages loaded on
+  // demand), de-duplicated by leg id across refreshes.
+  const allLegs: PaperSlipLeg[] = (() => {
+    if (!showLegs) return [];
+    const byId = new Map<number, PaperSlipLeg>();
+    for (const leg of [...(legsData?.legs ?? []), ...extraLegs]) byId.set(leg.id, leg);
+    return [...byId.values()];
+  })();
+  const legById = new Map(allLegs.map((leg) => [leg.id, leg]));
+  const slipLegsAsPicks: PaperPick[] = allLegs
+      .filter((leg) => leg.event_id !== null)
+      .map((leg) => ({
+        id: -leg.id,
+        event_id: leg.event_id!,
+        competition: leg.competition,
+        home: leg.home,
+        away: leg.away,
+        provider: leg.provider,
+        provider_slug: leg.provider_slug,
+        home_team_id: leg.home_team_id ?? 0,
+        away_team_id: leg.away_team_id ?? 0,
+        event_status: leg.event_status ?? "unknown",
+        kickoff: leg.kickoff ?? null,
+        side: leg.side,
+        line: leg.line,
+        odds: leg.odds,
+        minute: leg.minute,
+        home_score_at_save: null,
+        away_score_at_save: null,
+        total_corners: leg.total_corners,
+        home_corners: null,
+        away_corners: null,
+        pace_per_minute: null,
+        projected_total: null,
+        projection_low: null,
+        projection_high: null,
+        rec_over_line: null,
+        rec_under_line: null,
+        needed: null,
+        needed_per_minute: null,
+        model_risk: false,
+        early_pace: false,
+        event_status_at_save: leg.event_status ?? "unknown",
+        status: leg.status,
+        final_total: leg.final_total,
+        final_home_corners: null,
+        final_away_corners: null,
+        model_over: null,
+        model_under: leg.model_probability,
+        outcome: null,
+        match_period: null,
+        first_half_corners_so_far: null,
+        second_half_corners_so_far: null,
+        selected_model_probability: leg.model_probability,
+        bookmaker_implied_probability: null,
+        home_odds_at_pick: null,
+        draw_odds_at_pick: null,
+        away_odds_at_pick: null,
+        market_favourite: null,
+        form_stronger: null,
+        stats: null,
+        stats_captured_at: null,
+        stats_source: null,
+        stats_minute: null,
+        settlement_rule: null,
+        settlement_reason_code: leg.settlement_reason_code,
+        settlement_detail: leg.settlement_detail,
+        created_at: leg.price_captured_at ?? leg.kickoff ?? new Date().toISOString(),
+        settled_at: null,
+        data_cutoff_at: leg.price_captured_at ?? leg.kickoff ?? new Date().toISOString(),
+      })) as PaperPick[];
+  const effectivePicks =
+    source === "mine"
+      ? picks
+      : source === "slips"
+        ? slipLegsAsPicks
+        : [...picks, ...slipLegsAsPicks];
+  // Your own settled picks for each fixture, newest first — same event,
+  // then either team, then the league — so every card shows its history
+  // the way the corners board does.
+  const pickHistory = (() => {
+    const byEvent = new Map<number, PaperPick[]>();
+    const byTeam = new Map<number, PaperPick[]>();
+    const byLeague = new Map<string, PaperPick[]>();
+    for (const pick of effectivePicks) {
+      if (
+        pick.status !== "won" &&
+        pick.status !== "lost" &&
+        pick.status !== "push" &&
+        pick.status !== "void"
+      )
+        continue;
+      for (const [map, key] of [
+        [byEvent, pick.event_id],
+        [byTeam, pick.home_team_id],
+        [byTeam, pick.away_team_id],
+      ] as const) {
+        const list = map.get(key) ?? [];
+        list.push(pick);
+        map.set(key, list);
+      }
+      const league = byLeague.get(pick.competition) ?? [];
+      league.push(pick);
+      byLeague.set(pick.competition, league);
+    }
+    const sortNewest = (list: PaperPick[]) =>
+      list.sort((a, b) => (b.kickoff ?? "").localeCompare(a.kickoff ?? ""));
+    for (const list of [...byEvent.values(), ...byTeam.values(), ...byLeague.values()]) {
+      sortNewest(list);
+    }
+    return { byEvent, byTeam, byLeague };
+  })();
   const books = useMemo(
-    () => [...new Set(picks.map((pick) => pick.provider))].sort(),
-    [picks],
+    () => [...new Set(effectivePicks.map((pick) => pick.provider))].sort(),
+    [effectivePicks],
   );
   const competitions = useMemo(
-    () => [...new Set(picks.map((pick) => pick.competition))].sort(),
-    [picks],
+    () => [...new Set(effectivePicks.map((pick) => pick.competition))].sort(),
+    [effectivePicks],
   );
 
   const recordedWeeks = useMemo(() => {
     const counts = new Map<string, number>();
-    for (const pick of picks) {
+    for (const pick of effectivePicks) {
       const created = new Date(pick.created_at);
       if (Number.isNaN(created.getTime())) continue;
       const key = localDayKey(weekStartFor(created));
@@ -104,7 +319,7 @@ export function PaperPicksPanel() {
     const current = localDayKey(weekStartFor(new Date()));
     if (!counts.has(current)) counts.set(current, 0);
     return [...counts.entries()].sort((a, b) => b[0].localeCompare(a[0]));
-  }, [picks]);
+  }, [effectivePicks]);
 
   const currentWeekKey = localDayKey(weekStartFor(new Date()));
   const previousWeekDate = new Date();
@@ -116,14 +331,70 @@ export function PaperPicksPanel() {
   const needle = query.trim().toLowerCase();
   const rangeStart = rangeStartFor(range);
   const weekBounds = weekBoundsFor(week);
+  // Weeks that actually have picks, newest first, labeled by week number.
+  const pickWeeks = (() => {
+    const byMonday = new Map<string, number>();
+    for (const pick of effectivePicks) {
+      const at = Date.parse(pick.created_at);
+      if (Number.isNaN(at)) continue;
+      const monday = new Date(at);
+      monday.setDate(monday.getDate() - ((monday.getDay() + 6) % 7));
+      monday.setHours(0, 0, 0, 0);
+      const key = monday.toISOString().slice(0, 10);
+      byMonday.set(key, (byMonday.get(key) ?? 0) + 1);
+    }
+    const weekNumber = (d: Date) => {
+      const target = new Date(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()));
+      const day = (target.getUTCDay() + 6) % 7;
+      target.setUTCDate(target.getUTCDate() - day + 3);
+      const first = new Date(Date.UTC(target.getUTCFullYear(), 0, 4));
+      return 1 + Math.round(((target.getTime() - first.getTime()) / 86400000 - 3 + ((first.getUTCDay() + 6) % 7)) / 7);
+    };
+    const fmt = (key: string) =>
+      new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "short" }).format(new Date(key + "T00:00:00"));
+    return [...byMonday.entries()]
+      .sort((a, b) => b[0].localeCompare(a[0]))
+      .map(([key, count]) => {
+        const monday = new Date(key + "T00:00:00");
+        const sunday = new Date(monday);
+        sunday.setDate(sunday.getDate() + 6);
+        return {
+          value: key,
+          label: `Week ${weekNumber(monday)} · ${fmt(key)}–${fmt(sunday.toISOString().slice(0, 10))} (${count})`,
+        };
+      });
+  })();
   const matchesDate = (createdAt: string) => {
     const at = Date.parse(createdAt);
+    if (Number.isNaN(at)) return false;
     if (weekBounds) return at >= weekBounds.start && at < weekBounds.end;
+    // Custom start/end dates only belong to the today/week/custom presets.
+    // Applying them under month/all made those filters silently stay narrow.
+    if (
+      (range === "today" || range === "week" || range === "custom") &&
+      (startDate || endDate)
+    ) {
+      const d = new Date(at);
+      const day = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+      if (startDate && day < startDate) return false;
+      if (endDate && day > endDate) return false;
+    }
+    if (dateMonth || dateYear) {
+      const d = new Date(at);
+      if (dateMonth && String(d.getMonth() + 1).padStart(2, "0") !== dateMonth) return false;
+      if (dateYear && String(d.getFullYear()) !== dateYear) return false;
+    }
+    if (range === "lastmonth") {
+      const first = new Date();
+      first.setHours(0, 0, 0, 0);
+      first.setDate(1);
+      return rangeStart !== null && at >= rangeStart && at < first.getTime();
+    }
     return !rangeStart || at >= rangeStart;
   };
 
   // Summary follows date range but ignores status filter so tiles don't collapse.
-  const rangeScoped = picks.filter((pick) => matchesDate(pick.created_at));
+  const rangeScoped = effectivePicks.filter((pick) => matchesDate(pick.created_at));
   const summary = rangeScoped.reduce(
     (acc, pick) => {
       const key = pick.status as StatusKey;
@@ -143,9 +414,17 @@ export function PaperPicksPanel() {
     } as Record<StatusKey, SideCount>,
   );
 
-  const visible = picks
+  const visible = effectivePicks
     .filter((pick) => {
       if (!matchesDate(pick.created_at)) return false;
+      if (onlyFinishedFollowed) {
+        const finished =
+          pick.status === "won" ||
+          pick.status === "lost" ||
+          pick.status === "push" ||
+          pick.status === "void";
+        if (!finished || !favorites.isFollowed(pick.event_id)) return false;
+      }
       if (status !== "all" && pick.status !== status) return false;
       if (patternOnly && !meetsPickPattern(pick.total_corners, pick.odds)) return false;
       if (book && pick.provider !== book) return false;
@@ -169,6 +448,41 @@ export function PaperPicksPanel() {
       return Date.parse(b.created_at) - Date.parse(a.created_at);
     });
 
+  // True total behind the count line: every pick in scope plus every slip
+  // game on the server (not just the pages loaded so far).
+  const totalGames =
+    (source === "slips" ? 0 : picks.length) +
+    (showLegs ? (legsData?.total ?? allLegs.length) : 0);
+  // Under All dates the denominator is that true total; under a narrower
+  // preset it is the loaded games in scope, so today never reads 482 of 7,595.
+  const scopedTotalGames =
+    range === "all" && !weekBounds ? totalGames : effectivePicks.length;
+
+  // All dates means every slip game, not just the newest page: once the
+  // first page lands, fetch the remaining pages automatically so the All
+  // tile and filters reconcile with the slips total (2 games per slip).
+  useEffect(() => {
+    if (!showLegs || range !== "all" || weekBounds || loadingMoreLegs) return;
+    const total = legsData?.total ?? 0;
+    if (total > (legsData?.legs.length ?? 0) + extraLegs.length) {
+      void loadMoreLegs();
+    }
+  }, [showLegs, range, weekBounds, legsData, extraLegs.length, loadingMoreLegs]);
+
+  const rangeLabel = weekBounds
+    ? "Selected week"
+    : range === "today"
+      ? "Today"
+      : range === "week"
+        ? "This week"
+        : range === "month"
+          ? "This month"
+          : range === "lastmonth"
+            ? "Last month"
+            : range === "custom"
+              ? "Custom range"
+              : "All dates";
+
   // Money/ticket reading uses scope filters only (not status/search/pattern),
   // so a status filter cannot re-pair legs into different tickets.
   const scoped = picks.filter((pick) => {
@@ -184,6 +498,14 @@ export function PaperPicksPanel() {
   const [settling, setSettling] = useState<PaperPick | null>(null);
   const [deleting, setDeleting] = useState<PaperPick | null>(null);
   const [deletingBusy, setDeletingBusy] = useState(false);
+
+  // Render one slice at a time: with slip legs merged in, mounting every
+  // matching card at once is what made this tab feel stuck.
+  const RENDER_PAGE = 50;
+  const [renderLimit, setRenderLimit] = useState(RENDER_PAGE);
+  useEffect(() => {
+    setRenderLimit(RENDER_PAGE);
+  }, [status, book, competition, query, range, week, source, startDate, endDate, dateMonth, dateYear]);
 
   useEffect(() => {
     if (!deleting) return;
@@ -213,6 +535,7 @@ export function PaperPicksPanel() {
       params.set("pdate", range);
     else params.delete("pdate");
     setOrDel("pstatus", status, "all");
+    setOrDel("psource", source, "all");
     if (patternOnly) params.set("ppattern", "1");
     else params.delete("ppattern");
     setOrDel("pbook", book, "");
@@ -225,7 +548,7 @@ export function PaperPicksPanel() {
     if (next !== current) {
       router.replace(next ? `${pathname}?${next}` : pathname, { scroll: false });
     }
-  }, [range, week, status, patternOnly, book, competition, query, pathname, router, searchParams]);
+  }, [range, week, status, source, patternOnly, book, competition, query, pathname, router, searchParams]);
 
   async function confirmDelete() {
     if (!deleting || deletingBusy) return;
@@ -262,8 +585,9 @@ export function PaperPicksPanel() {
     <section className="mt-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <p className="max-w-2xl text-xs leading-relaxed text-mist-400">
-          Hand-recorded corner picks. Only verified final results qualify for
-          training. Unverified picks stay pending; the last live corner count is
+          Hand-recorded corner picks, with every paper-slip game shown as a
+          single game alongside them. Only verified final results qualify for
+          training. Unverified games stay pending; the last live corner count is
           never treated as the final count.
         </p>
         <button
@@ -276,8 +600,180 @@ export function PaperPicksPanel() {
         </button>
       </div>
 
-      {data ? (
-        <div className="mt-4 grid grid-cols-2 gap-2 sm:grid-cols-6">
+      <div className="mt-4 flex flex-wrap items-center gap-2">
+        {(
+          [
+            { key: "all", label: "All games" },
+            { key: "mine", label: "My picks" },
+            { key: "slips", label: "Slip legs" },
+          ] as const
+        ).map((option) => (
+          <button
+            key={option.key}
+            type="button"
+            onClick={() => setSource(option.key)}
+            aria-pressed={source === option.key}
+            className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-semibold transition ${
+              source === option.key
+                ? "border-turf-400/60 bg-turf-500 text-ink-950"
+                : "border-line text-mist-200 hover:border-turf-400/40"
+            }`}
+          >
+            <FontAwesomeIcon icon={faLayerGroup} className="size-3" />
+            {option.label}
+          </button>
+        ))}
+        {showLegs ? (
+          <span className="font-mono text-[10px] tracking-widest text-mist-500 uppercase">
+            {legsLoading && allLegs.length === 0
+              ? "reading slip games..."
+              : `${allLegs.length} of ${legsData?.total ?? allLegs.length} slip games loaded`}
+          </span>
+        ) : null}
+      </div>
+
+      {data || allLegs.length > 0 ? (
+        <div className="mt-4">
+          <FilterPanel
+            preset={range}
+            onPreset={applyPickPreset}
+            month={dateMonth}
+            onMonth={setDateMonth}
+            year={dateYear}
+            onYear={setDateYear}
+            startDate={startDate}
+            onStartDate={setStartDate}
+            endDate={endDate}
+            onEndDate={setEndDate}
+            weeks={pickWeeks}
+            weekValue={weekValue}
+            onWeekChange={(value) => {
+              setWeekValue(value);
+              if (!value) {
+                applyPickPreset("week");
+                return;
+              }
+              const monday = new Date(value + "T00:00:00");
+              const sunday = new Date(monday);
+              sunday.setDate(sunday.getDate() + 6);
+              const key = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+              setStartDate(key(monday));
+              setEndDate(key(sunday));
+            }}
+            rows={rowsCap}
+            onRows={setRowsCap}
+            query={query}
+            onQuery={setQuery}
+            searchPlaceholder="Search team, side, provider…"
+            onExport={() =>
+              downloadCsv(
+                "paper-picks.csv",
+                [
+                  "created_at,home,away,competition,side,line,odds,status,final_total",
+                  ...visible.map((pick) =>
+                    [
+                      pick.created_at,
+                      JSON.stringify(pick.home),
+                      JSON.stringify(pick.away),
+                      JSON.stringify(pick.competition),
+                      pick.side,
+                      pick.line,
+                      pick.odds,
+                      pick.status,
+                      pick.final_total ?? "",
+                    ].join(","),
+                  ),
+                ],
+              )
+            }
+            onReset={() => {
+              setRange("all");
+              setDateMonth("");
+              setDateYear("");
+              setStartDate("");
+              setEndDate("");
+              setRowsCap("all");
+              setOnlyFinishedFollowed(false);
+              setStatus("all");
+              setBook("");
+              setCompetition("");
+              setQuery("");
+              setPatternOnly(false);
+              setWeek("");
+            }}
+            extra={
+              <>
+                <label
+                  className={`inline-flex cursor-pointer items-center gap-1.5 self-end rounded-lg border px-3 py-1.5 font-mono text-[10px] tracking-widest uppercase transition ${
+                    patternOnly
+                      ? "border-turf-400/40 bg-turf-500/10 text-turf-200"
+                      : "border-line text-mist-400 hover:text-mist-100"
+                  }`}
+                  title="Show only picks with 4+ corners already seen and a price under 1.45"
+                >
+                  <input
+                    type="checkbox"
+                    checked={patternOnly}
+                    onChange={(event) => setPatternOnly(event.target.checked)}
+                    className="sr-only"
+                  />
+                  <FontAwesomeIcon icon={faBullseye} className="size-3" />
+                  pattern
+                </label>
+                <label className="flex flex-col gap-1">
+                  <span className="font-mono text-[10px] tracking-widest text-mist-500 uppercase">Bookmaker</span>
+                  <select
+                    value={book}
+                    onChange={(event) => setBook(event.target.value)}
+                    aria-label="Bookmaker"
+                    className="rounded-xl border border-line bg-ink-900 px-3 py-2 text-[12px] text-mist-100"
+                  >
+                    <option value="">All bookmakers</option>
+                    {books.map((name) => (
+                      <option key={name} value={name}>
+                        {name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="flex flex-col gap-1">
+                  <span className="font-mono text-[10px] tracking-widest text-mist-500 uppercase">Competition</span>
+                  <select
+                    value={competition}
+                    onChange={(event) => setCompetition(event.target.value)}
+                    aria-label="Competition"
+                    className="max-w-[240px] rounded-xl border border-line bg-ink-900 px-3 py-2 text-[12px] text-mist-100"
+                  >
+                    <option value="">All competitions</option>
+                    {competitions.map((name) => (
+                      <option key={name} value={name}>
+                        {name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </>
+            }
+          />
+        </div>
+      ) : null}
+
+      {data || allLegs.length > 0 ? (
+        <div className="mt-4 grid grid-cols-2 gap-2 sm:grid-cols-4 lg:grid-cols-8">
+          <Summary
+            key="all"
+            label="All"
+            value={range === "all" && !weekBounds ? totalGames : rangeScoped.length}
+            sides={{
+              total: rangeScoped.length,
+              over: rangeScoped.filter((pick) => pick.side === "over").length,
+              under: rangeScoped.filter((pick) => pick.side === "under").length,
+            }}
+            tone="text-mist-100"
+            icon={faLayerGroup}
+            active={status === "all"}
+            onSelect={() => setStatus("all")}
+          />
           {(
             [
               { key: "pending", label: "Pending", tone: "text-mist-100" },
@@ -301,129 +797,37 @@ export function PaperPicksPanel() {
               }
             />
           ))}
+          <Summary
+            key="finished"
+            label="Finished"
+            value={effectivePicks.filter(
+              (pick) =>
+                (pick.status === "won" ||
+                  pick.status === "lost" ||
+                  pick.status === "push" ||
+                  pick.status === "void") &&
+                favorites.isFollowed(pick.event_id),
+            ).length}
+            sides={{
+              total: effectivePicks.filter(
+                (pick) =>
+                  (pick.status === "won" ||
+                    pick.status === "lost" ||
+                    pick.status === "push" ||
+                    pick.status === "void") &&
+                  favorites.isFollowed(pick.event_id),
+              ).length,
+              over: 0,
+              under: 0,
+            }}
+            tone="text-mist-100"
+            icon={STATUS_ICONS.won}
+            active={onlyFinishedFollowed}
+            onSelect={() => setOnlyFinishedFollowed((current) => !current)}
+          />
         </div>
       ) : null}
 
-      <div className="mt-4 flex flex-wrap items-center gap-2">
-        <div
-          className="flex overflow-hidden rounded-xl border border-line"
-          role="group"
-          aria-label="Recorded"
-        >
-          {(
-            [
-              { key: "today", label: "Today" },
-              { key: "week", label: "This week" },
-              { key: "month", label: "This month" },
-              { key: "all", label: "All" },
-            ] as const
-          ).map((option) => (
-            <button
-              key={option.key}
-              type="button"
-              onClick={() => {
-                setWeek("");
-                setRange(option.key);
-              }}
-              aria-pressed={!week && range === option.key}
-              title={`Show picks recorded ${option.label.toLowerCase()}`}
-              className={`px-2.5 py-2 font-mono text-[10px] tracking-widest uppercase transition ${
-                !week && range === option.key
-                  ? "bg-turf-500/15 text-turf-200"
-                  : "text-mist-400 hover:text-mist-100"
-              }`}
-            >
-              {option.label}
-            </button>
-          ))}
-        </div>
-        <select
-          value={week}
-          onChange={(event) => setWeek(event.target.value)}
-          aria-label="Recorded week"
-          title="Show picks recorded in one week"
-          className="rounded-xl border border-line bg-ink-900 px-3 py-2 text-[12px] text-mist-100"
-        >
-          <option value="">{rangePlaceholder(range)}</option>
-          {recordedWeeks
-            .filter(
-              ([value]) =>
-                !(range === "week" && value === localDayKey(weekStartFor(new Date()))),
-            )
-            .map(([value, count]) => (
-              <option key={value} value={value}>
-                {weekOptionLabel(value, count)}
-              </option>
-            ))}
-        </select>
-        <select
-          value={status}
-          onChange={(event) => setStatus(event.target.value as typeof status)}
-          aria-label="Status"
-          className="rounded-xl border border-line bg-ink-900 px-3 py-2 text-[12px] text-mist-100"
-        >
-          <option value="all">All statuses</option>
-          <option value="pending">Pending</option>
-          <option value="needs_data">Needs data</option>
-          <option value="won">Won</option>
-          <option value="lost">Lost</option>
-          <option value="push">Push</option>
-          <option value="void">Void</option>
-        </select>
-        <label
-          className={`inline-flex cursor-pointer items-center gap-1.5 rounded-xl border px-3 py-2 font-mono text-[10px] tracking-widest uppercase transition ${
-            patternOnly
-              ? "border-turf-400/40 bg-turf-500/10 text-turf-200"
-              : "border-line text-mist-400 hover:text-mist-100"
-          }`}
-          title="Show only picks with 4+ corners already seen and a price under 1.45"
-        >
-          <input
-            type="checkbox"
-            checked={patternOnly}
-            onChange={(event) => setPatternOnly(event.target.checked)}
-            className="sr-only"
-          />
-          <FontAwesomeIcon icon={faBullseye} className="size-3" />
-          pattern
-        </label>
-        <select
-          value={book}
-          onChange={(event) => setBook(event.target.value)}
-          aria-label="Bookmaker"
-          className="rounded-xl border border-line bg-ink-900 px-3 py-2 text-[12px] text-mist-100"
-        >
-          <option value="">All bookmakers</option>
-          {books.map((name) => (
-            <option key={name} value={name}>
-              {name}
-            </option>
-          ))}
-        </select>
-        <select
-          value={competition}
-          onChange={(event) => setCompetition(event.target.value)}
-          aria-label="Competition"
-          className="max-w-[240px] rounded-xl border border-line bg-ink-900 px-3 py-2 text-[12px] text-mist-100"
-        >
-          <option value="">All competitions</option>
-          {competitions.map((name) => (
-            <option key={name} value={name}>
-              {name}
-            </option>
-          ))}
-        </select>
-        <input
-          type="search"
-          value={query}
-          onChange={(event) => setQuery(event.target.value)}
-          placeholder="Search team, side, book…"
-          className="min-w-[200px] flex-1 rounded-xl border border-line bg-ink-900 px-3 py-2 text-[12px] text-mist-100 placeholder:text-mist-500"
-        />
-        <span className="font-mono text-[10px] tracking-widest text-mist-500 uppercase">
-          {visible.length} of {picks.length}
-        </span>
-      </div>
 
       {data && picks.length > 0 ? <PickPatternsPanel picks={picks} /> : null}
 
@@ -487,9 +891,21 @@ export function PaperPicksPanel() {
         />
       </div>
 
+      {data || allLegs.length > 0 ? (
+        <p className="mt-4 font-mono text-[10px] tracking-widest text-mist-500 uppercase">
+          Showing {visible.length} of {scopedTotalGames} games · {rangeLabel}
+          {status !== "all" ? ` · ${status.replace("_", " ")}` : ""}
+          {source === "mine" ? " · my picks" : source === "slips" ? " · slip legs" : ""}
+        </p>
+      ) : null}
+
       {visible.length === 0 ? (
         <div className="mt-4 rounded-xl border border-line bg-ink-900/50 p-5 text-sm text-mist-400">
-          <p>No paper picks match these filters.</p>
+          <p>
+            {source === "mine"
+              ? "No paper picks match these filters."
+              : "No games match these filters."}
+          </p>
           {range === "week" && !week && lastWeekCount > 0 ? (
             <p className="mt-2 text-xs">
               Nothing is recorded this week yet. Last week has {lastWeekCount} picks.{" "}
@@ -505,9 +921,20 @@ export function PaperPicksPanel() {
         </div>
       ) : (
         <div className="mt-4 space-y-3">
-          {visible.map((pick) => (
+          {(rowsCap === "all"
+            ? visible.slice(0, renderLimit)
+            : visible.slice(0, Number(rowsCap))
+          ).map((pick) => {
+            const leg = pick.id < 0 ? legById.get(-pick.id) : undefined;
+            return (
             <div key={pick.id}>
-              {editing?.id === pick.id ? (
+              {leg ? (
+                <p className="mb-1 flex items-center gap-1.5 font-mono text-[9px] tracking-widest text-mist-500 uppercase">
+                  <FontAwesomeIcon icon={faLayerGroup} className="size-2.5 text-turf-300" />
+                  slip #{leg.slip_id ?? "?"} · leg {leg.leg_number} · single game
+                </p>
+              ) : null}
+              {editing?.id === pick.id && pick.id > 0 ? (
                 <div className="mb-1 rounded-xl border border-turf-400/40 bg-ink-950/40 px-3 py-2">
                   <PaperPickForm
                     eventId={pick.event_id}
@@ -534,19 +961,53 @@ export function PaperPicksPanel() {
                   onSaved={() => {
                     setSettling(null);
                     reload();
+                    reloadLegs();
                   }}
                 />
               ) : null}
               <PaperPickCard
                 pick={pick}
-                onEdit={(target) => setEditing(target)}
-                onDelete={(id) => setDeleting(picks.find((item) => item.id === id) ?? null)}
+                history={pickHistory.byEvent.get(pick.event_id) ?? pickHistory.byTeam.get(pick.home_team_id) ?? pickHistory.byTeam.get(pick.away_team_id) ?? pickHistory.byLeague.get(pick.competition) ?? []}
+                onEdit={pick.id < 0 ? undefined : (target) => setEditing(target)}
+                onDelete={
+                  pick.id < 0
+                    ? undefined
+                    : (id) => setDeleting(picks.find((item) => item.id === id) ?? null)
+                }
                 onSettle={(target) => setSettling(target)}
               />
             </div>
-          ))}
+            );
+          })}
         </div>
       )}
+
+      {visible.length > 0 ? (
+        <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+          {rowsCap === "all" && visible.length > renderLimit ? (
+            <button
+              type="button"
+              onClick={() => setRenderLimit((v) => v + 250)}
+              className="rounded-lg border border-line px-4 py-2 font-mono text-[11px] tracking-widest text-mist-300 uppercase transition hover:border-turf-400/40 hover:text-turf-200"
+            >
+              show more games ({Math.min(renderLimit, visible.length)} of {visible.length})
+            </button>
+          ) : null}
+          {showLegs &&
+          (legsData?.total ?? 0) > (legsData?.legs.length ?? 0) + extraLegs.length ? (
+            <button
+              type="button"
+              onClick={() => void loadMoreLegs()}
+              disabled={loadingMoreLegs}
+              className="rounded-lg border border-line px-4 py-2 font-mono text-[11px] tracking-widest text-mist-300 uppercase transition hover:border-turf-400/40 hover:text-turf-200 disabled:opacity-60"
+            >
+              {loadingMoreLegs
+                ? "loading all slip games..."
+                : `load all slip games (${(legsData?.total ?? 0) - ((legsData?.legs.length ?? 0) + extraLegs.length)} more)`}
+            </button>
+          ) : null}
+        </div>
+      ) : null}
 
       <p className="mt-3 text-[11px] leading-relaxed text-mist-500">
         The amounts above read the record the way the picks were played: two
@@ -636,9 +1097,11 @@ function Summary({
       onClick={onSelect}
       aria-pressed={active}
       title={
-        active
-          ? `Showing only ${label.toLowerCase()} picks. Click to clear.`
-          : `Show only ${label.toLowerCase()} picks`
+        label === "All"
+          ? "All games in this view - every status"
+          : active
+            ? `Showing only ${label.toLowerCase()} picks. Click to clear.`
+            : `Show only ${label.toLowerCase()} picks`
       }
       className={`rounded-xl border px-3 py-2.5 text-left transition ${
         active
@@ -707,7 +1170,13 @@ function ManualFinalForm({
     setSaving(true);
     setError(null);
     try {
-      await setManualFinal(pick.id, homeCount, awayCount, source.trim(), user?.username ?? "");
+      // Negative ids are slip legs flattened as single games; their final
+      // goes to the slip-leg endpoint, real picks to the pick endpoint.
+      if (pick.id < 0) {
+        await setManualSlipLegFinal(-pick.id, homeCount, awayCount, source.trim(), user?.username ?? "");
+      } else {
+        await setManualFinal(pick.id, homeCount, awayCount, source.trim(), user?.username ?? "");
+      }
       onSaved();
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Could not save the final.");
@@ -985,6 +1454,11 @@ function rangeStartFor(range: RangeKey): number | null {
   if (range === "all") return null;
   const start = new Date();
   start.setHours(0, 0, 0, 0);
+  if (range === "lastmonth") {
+    start.setDate(1);
+    start.setMonth(start.getMonth() - 1);
+    return start.getTime();
+  }
   if (range === "week") {
     const offset = (start.getDay() + 6) % 7;
     start.setDate(start.getDate() - offset);

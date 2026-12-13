@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -220,6 +221,67 @@ func (im *Importer) GetPaperSlip(ctx context.Context, id int64) (*PaperSlip, err
 	return s, nil
 }
 
+// CountAllLegs counts flattened slip legs, optionally for one status, so
+// the single-games view can report the true total behind its pages.
+func (im *Importer) CountAllLegs(ctx context.Context, status string) (int, error) {
+	var n int
+	var err error
+	if status != "" {
+		err = im.pool.QueryRow(ctx, `SELECT count(*) FROM paper_slip_legs WHERE status = $1`, status).Scan(&n)
+	} else {
+		err = im.pool.QueryRow(ctx, `SELECT count(*) FROM paper_slip_legs`).Scan(&n)
+	}
+	if err != nil {
+		return 0, fmt.Errorf("count all legs: %w", err)
+	}
+	return n, nil
+}
+
+// ListAllLegs returns settled/open legs flattened across slips, newest
+// first — the single-games view behind the paper picks tab. Pagination is
+// offset-based like the slips list.
+func (im *Importer) ListAllLegs(ctx context.Context, limit, offset int, status string) ([]PaperSlipLeg, error) {
+	if limit < 1 {
+		limit = 200
+	}
+	if limit > 500 {
+		limit = 500
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	query := paperSlipLegSelect
+	args := []any{}
+	if status != "" {
+		query += ` WHERE l.status = $1`
+		args = append(args, status)
+	}
+	query += fmt.Sprintf(` ORDER BY l.id DESC LIMIT $%d OFFSET $%d`, len(args)+1, len(args)+2)
+	args = append(args, limit, offset)
+	rows, err := im.pool.Query(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list all legs: %w", err)
+	}
+	defer rows.Close()
+	out := []PaperSlipLeg{}
+	for rows.Next() {
+		var l PaperSlipLeg
+		if err := rows.Scan(&l.ID, &l.SlipID, &l.LegNumber, &l.EventID,
+			&l.CompetitionID, &l.HomeTeamID, &l.AwayTeamID, &l.Competition,
+			&l.Home, &l.Away, &l.Side, &l.Line, &l.Odds, &l.ProviderSlug,
+			&l.Provider, &l.PriceCapturedAt, &l.Minute, &l.TotalCorners,
+			&l.ProjectedTotal, &l.ModelOver, &l.ModelUnder,
+			&l.SelectedModelProbability, &l.FormSample, &l.PriorSource,
+			&l.Status, &l.FinalTotal, &l.SettledAt, &l.SettlementRule,
+			&l.SettlementReasonCode, &l.SettlementDetail, &l.EventStatus,
+			&l.HomeScore, &l.AwayScore, &l.Kickoff); err != nil {
+			return nil, fmt.Errorf("scan all legs row: %w", err)
+		}
+		out = append(out, l)
+	}
+	return out, rows.Err()
+}
+
 // PaperSlipSummary counts slips by status over the whole table, so the
 // filter tiles stay correct even though the list itself is capped.
 func (im *Importer) PaperSlipSummary(ctx context.Context) (map[string]int, error) {
@@ -243,21 +305,65 @@ func (im *Importer) PaperSlipSummary(ctx context.Context) (map[string]int, error
 // ListPaperSlips returns recent slips, newest first, with their legs
 // attached. A non-empty status filters server-side, so older won/lost slips
 // stay reachable once the unfiltered list outgrows the fetch cap.
-func (im *Importer) ListPaperSlips(ctx context.Context, limit int, status string) ([]PaperSlip, error) {
+// SlipWeek is one Monday-start week that has slips, for the week picker.
+type SlipWeek struct {
+	Monday string
+	Count  int
+}
+
+// SlipWeeks lists every week (Monday key, YYYY-MM-DD) that has slips,
+// newest first, so the week filter only offers weeks with actual data.
+func (im *Importer) SlipWeeks(ctx context.Context) ([]SlipWeek, error) {
+	rows, err := im.pool.Query(ctx, `
+		SELECT date_trunc('week', created_at)::date::text AS monday, count(*)
+		FROM paper_slips
+		GROUP BY 1
+		ORDER BY 1 DESC`)
+	if err != nil {
+		return nil, fmt.Errorf("list slip weeks: %w", err)
+	}
+	defer rows.Close()
+	out := []SlipWeek{}
+	for rows.Next() {
+		var w SlipWeek
+		if err := rows.Scan(&w.Monday, &w.Count); err != nil {
+			return nil, fmt.Errorf("scan slip week: %w", err)
+		}
+		out = append(out, w)
+	}
+	return out, rows.Err()
+}
+
+func (im *Importer) ListPaperSlips(ctx context.Context, limit, offset int, status string, from, to *time.Time) ([]PaperSlip, error) {
 	if limit < 1 {
 		limit = 200
 	}
 	if limit > 500 {
 		limit = 500
 	}
+	if offset < 0 {
+		offset = 0
+	}
 	query := paperSlipSelect
 	args := []any{}
+	conditions := []string{}
 	if status != "" {
-		query += ` WHERE s.status = $1`
+		conditions = append(conditions, fmt.Sprintf(`s.status = $%d`, len(args)+1))
 		args = append(args, status)
 	}
-	query += fmt.Sprintf(` ORDER BY s.created_at DESC, s.id DESC LIMIT $%d`, len(args)+1)
-	args = append(args, limit)
+	if from != nil {
+		conditions = append(conditions, fmt.Sprintf(`s.created_at >= $%d`, len(args)+1))
+		args = append(args, *from)
+	}
+	if to != nil {
+		conditions = append(conditions, fmt.Sprintf(`s.created_at < $%d`, len(args)+1))
+		args = append(args, *to)
+	}
+	if len(conditions) > 0 {
+		query += ` WHERE ` + strings.Join(conditions, " AND ")
+	}
+	query += fmt.Sprintf(` ORDER BY s.created_at DESC, s.id DESC LIMIT $%d OFFSET $%d`, len(args)+1, len(args)+2)
+	args = append(args, limit, offset)
 	rows, err := im.pool.Query(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("list paper slips: %w", err)

@@ -1,5 +1,6 @@
 "use client";
 
+import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import {
   faBullseye,
@@ -15,6 +16,8 @@ import {
   faTrashCan,
   faTriangleExclamation,
   faTrophy,
+  faCopy,
+  faCheck,
 } from "@fortawesome/free-solid-svg-icons";
 import { FontAwesomeIcon } from "@fortawesome/react-fontawesome";
 import type { IconDefinition } from "@fortawesome/free-solid-svg-icons";
@@ -100,17 +103,80 @@ export const STATUS_ICONS: Record<PaperPick["status"], IconDefinition> = {
 // PaperPickCard mirrors the live corner card: the same header, corner cells,
 // three metric tiles and footer, with the recorded decision pinned to the card
 // so progress can be read exactly where it is read on the board.
+// CopyFixtureButton copies "Home vs Away - 9 Dec 2026" so the fixture can
+// be pasted straight into a search.
+function CopyFixtureButton({ text }: { text: string }) {
+  const [copied, setCopied] = useState(false);
+  const timer = useRef<number | null>(null);
+
+  useEffect(
+    () => () => {
+      if (timer.current !== null) window.clearTimeout(timer.current);
+    },
+    [],
+  );
+
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      const area = document.createElement("textarea");
+      area.value = text;
+      area.style.position = "fixed";
+      area.style.opacity = "0";
+      document.body.appendChild(area);
+      area.select();
+      try {
+        document.execCommand("copy");
+      } finally {
+        area.remove();
+      }
+    }
+    setCopied(true);
+    if (timer.current !== null) window.clearTimeout(timer.current);
+    timer.current = window.setTimeout(() => setCopied(false), 1500);
+  }
+
+  return (
+    <button
+      type="button"
+      onClick={() => void copy()}
+      title={copied ? "Copied" : `Copy ${text}`}
+      aria-label={`Copy ${text}`}
+      className={`grid size-5 shrink-0 place-items-center rounded border transition ${
+        copied
+          ? "border-turf-400/40 bg-turf-500/10 text-turf-300"
+          : "border-line text-mist-500 hover:border-turf-400/40 hover:text-turf-200"
+      }`}
+    >
+      <FontAwesomeIcon icon={copied ? faCheck : faCopy} className="size-2.5" />
+    </button>
+  );
+}
+
 export function PaperPickCard({
   pick,
+  history,
   onDelete,
   onEdit,
   onSettle,
 }: {
   pick: PaperPick;
+  history?: PaperPick[];
   onDelete?: (id: number) => void;
   onEdit?: (pick: PaperPick) => void;
   onSettle?: (pick: PaperPick) => void;
 }) {
+  const kickoffDate = pick.kickoff
+    ? new Intl.DateTimeFormat("en-GB", {
+        day: "numeric",
+        month: "short",
+        year: "numeric",
+        hour: "2-digit",
+        minute: "2-digit",
+      }).format(new Date(pick.kickoff))
+    : null;
+  const pastPicks = (history ?? []).filter((h) => h.id !== pick.id);
   const homeCrest = absoluteAsset(`/api/v1/teams/${pick.home_team_id}/crest`);
   const awayCrest = absoluteAsset(`/api/v1/teams/${pick.away_team_id}/crest`);
 
@@ -236,6 +302,11 @@ export function PaperPickCard({
           <span className="font-mono text-[10px] text-mist-500">
             recorded {formatAge(pick.created_at)}
           </span>
+          {kickoffDate ? (
+            <span className="font-mono text-[10px] text-mist-400">
+              {kickoffDate}
+            </span>
+          ) : null}
           {pick.recovered_at ? (
             <span
               title="Reconstructed from the corner snapshot taken when it was recorded, after a dedupe merge deleted the row."
@@ -260,6 +331,11 @@ export function PaperPickCard({
             <FontAwesomeIcon icon={faFilePen} className="size-2.5" />
             {pick.side} {pick.line} @ {pick.odds.toFixed(2)} · {pick.provider}
           </span>
+          {kickoffDate ? (
+            <CopyFixtureButton
+              text={`${pick.home} vs ${pick.away} - ${new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "short", year: "numeric" }).format(new Date(pick.kickoff!))}`}
+            />
+          ) : null}
         </span>
       </header>
 
@@ -295,6 +371,27 @@ export function PaperPickCard({
             strong
           />
         </div>
+
+        {pastPicks.length > 0 ? (
+          <p className="mt-2 font-mono text-[9px] tracking-widest text-mist-400 uppercase">
+            <span className="mr-1 text-mist-500">your last legs on this fixture:</span>
+            {pastPicks
+              .slice(0, 2)
+              .map((h) => {
+                const day = h.kickoff
+                  ? new Intl.DateTimeFormat("en-GB", {
+                      day: "numeric",
+                      month: "short",
+                    }).format(new Date(h.kickoff))
+                  : "?";
+                const total =
+                  h.final_total !== null ? ` · ${h.final_total}` : "";
+                return `${day} · ${h.side === "over" ? "O" : "U"} ${h.line} @${h.odds.toFixed(2)}${total} · ${h.status.toUpperCase()}`;
+              })
+              .join(" · ")}
+            {pastPicks.length > 2 ? ` · +${pastPicks.length - 2} more` : ""}
+          </p>
+        ) : null}
 
         {settled || needsData ? null : (
         <div className="mt-3 grid gap-1.5 sm:grid-cols-3">
